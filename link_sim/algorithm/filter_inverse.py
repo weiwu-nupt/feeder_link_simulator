@@ -30,7 +30,7 @@ def inverse_taps(model):
     if model.parameters["impl"] == "IIR":
         length = max(len(arrays["b"]), len(arrays["a"]))
     if length > 8192:
-        raise ValueError("预补偿当前支持最多 8192 抽头的低通模型，请降低低通阶数")
+        raise ValueError("补偿当前支持最多 8192 抽头的低通模型，请降低低通阶数")
     taps = max(129, 2*length+1)
     size = 1 << (max(4096, 8*taps)-1).bit_length()
     if "sos" in arrays:
@@ -40,14 +40,14 @@ def inverse_taps(model):
     else:
         response = np.fft.fft(arrays["h"], size)
     if not np.all(np.isfinite(response)) or np.max(abs(response)) == 0:
-        raise ValueError("低通模型的频响无效或全为零，无法预补偿")
+        raise ValueError("低通模型的频响无效或全为零，无法补偿")
     inverse = response.conj()/(abs(response)**2 + 1e-6*np.max(abs(response)**2))
     inverse *= np.minimum(1., 10./np.maximum(abs(inverse), 1e-30))
     impulse = np.fft.fftshift(np.fft.ifft(inverse))
     delay = taps//2
     h = impulse[size//2-delay:size//2+delay+1]*np.kaiser(taps, 8.6)
     if not np.any(abs(h) > 1e-15):
-        raise ValueError("无法得到有效预补偿抽头，请检查低通模型")
+        raise ValueError("无法得到有效补偿抽头，请检查低通模型")
     peak = np.max(abs(np.fft.fft(h, size)))
     if peak > 10.:
         h *= 10./peak

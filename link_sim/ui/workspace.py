@@ -2,7 +2,7 @@
 from importlib import import_module
 from concurrent.futures import ThreadPoolExecutor
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QLabel,QProgressBar,QScrollArea,QSizePolicy,QTabWidget,QVBoxLayout,QWidget
+from PySide6.QtWidgets import QLabel,QMessageBox,QProgressBar,QScrollArea,QSizePolicy,QTabWidget,QVBoxLayout,QWidget
 from link_sim.ui.styles import APP_STYLE
 
 def _configure_charts():
@@ -39,6 +39,7 @@ QTabBar::tab:selected{background:#0d6078;color:white;border-bottom:2px solid #42
 class LazyDialogPage(QWidget):
     import_finished = Signal(object, object)
     load_finished = Signal(bool, str)
+    model_requested = Signal(object)
 
     def __init__(self, module_name, class_name, parent=None):
         super().__init__(parent)
@@ -90,6 +91,9 @@ class LazyDialogPage(QWidget):
             if error is not None:
                 raise error
             dialog = cls(parent=self)
+            request_signal = getattr(dialog, "model_requested", None)
+            if request_signal is not None:
+                request_signal.connect(self.model_requested)
             dialog.setWindowFlags(Qt.WindowType.Widget)
             dialog.setWindowState(Qt.WindowState.WindowNoState)
             dialog.setModal(False)
@@ -117,13 +121,50 @@ class LazyDialogPage(QWidget):
 
 class ChannelWorkspace(QWidget):
     def __init__(self,parent=None):
-        super().__init__(parent);self.setStyleSheet(EMBEDDED_STYLE);layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0);tabs=QTabWidget();tabs.setDocumentMode(True);layout.addWidget(tabs)
-        definitions=(("功放","link_sim.algorithm.pa_model","PAModelDialog"),
-                     ("滤波器","link_sim.algorithm.filter_model","FilterModelDialog"),
-                     ("混频器","link_sim.algorithm.mixer_model","MixerModelDialog"),
-                     ("ADC/DAC","link_sim.algorithm.ad_model","ADDAModelDialog"),
-                     ("底噪模型","link_sim.algorithm.noise_model","NoiseModelDialog"))
-        for title,module,cls in definitions:tabs.addTab(LazyDialogPage(module,cls,tabs),title)
+        super().__init__(parent)
+        self.setStyleSheet(EMBEDDED_STYLE)
+        layout=QVBoxLayout(self)
+        layout.setContentsMargins(0,0,0,0)
+        self.tabs=QTabWidget()
+        self.tabs.setDocumentMode(True)
+        layout.addWidget(self.tabs)
+        self.model_pages = {}
+        self.requested_models = {}
+        definitions=(("pa","功放","link_sim.algorithm.pa_model","PAModelDialog"),
+                     ("filter","滤波器","link_sim.algorithm.filter_model","FilterModelDialog"),
+                     ("mixer","混频器","link_sim.algorithm.mixer_model","MixerModelDialog"),
+                     ("adda","ADC/DAC","link_sim.algorithm.ad_model","ADDAModelDialog"),
+                     ("noise","底噪模型","link_sim.algorithm.noise_model","NoiseModelDialog"))
+        for kind,title,module,cls in definitions:
+            page = LazyDialogPage(module,cls,self.tabs)
+            self.model_pages[kind] = page
+            self.tabs.addTab(page,title)
+            page.load_finished.connect(lambda ok,error,k=kind:self._apply_requested_model(k,ok,error))
+
+    def open_model(self, model):
+        model = model.validated()
+        kind = "pa" if model.kind == "dpd" else model.kind
+        page = self.model_pages[kind]
+        self.requested_models[kind] = model
+        self.tabs.setCurrentWidget(page)
+        if page.loaded:
+            self._apply_requested_model(kind,True,"")
+        else:
+            page.ensure_loaded(background=True)
+
+    def _apply_requested_model(self, kind, loaded, error):
+        model = self.requested_models.pop(kind,None)
+        if model is None:
+            return
+        try:
+            if not loaded:
+                raise RuntimeError(error)
+            dialog = self.model_pages[kind].dialog
+            dialog.model_actions.apply(model)
+            if kind in ("filter","mixer"):
+                dialog.tabs.setCurrentIndex(0)
+        except Exception as exc:
+            QMessageBox.warning(self,"打开信道模型失败",str(exc))
 
 def simulation_pages(parent=None):
     return [("信道仿真",ChannelWorkspace(parent)),

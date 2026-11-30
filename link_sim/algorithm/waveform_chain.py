@@ -20,17 +20,18 @@ from .pa_dpd_core import signature
 
 
 MAX_SAMPLES = 262144
-KINDS = {"source": "基带信号源", "dpd": "数字预失真（DPD）", "dac": "AD/DA", "filter": "滤波器",
+KINDS = {"source": "基带信号源", "dpd": "功放预失真", "dac": "AD/DA", "filter": "滤波器",
          "mixer": "上变频器", "pa": "功率放大器", "gain": "增益",
          "frequency": "频率偏移", "awgn": "加性白噪声"}
 KINDS.update(noise="底噪模型", frame_source="按帧发射信号", rrc_tx="发射 RRC", channel="无线信道",
              xpic="交叉极化信道（XPIC）", dual_channel="无线信道（双路）",
              fastica="FastICA 双路分离", downmixer="下变频器",
              rx_adc="接收 ADC", rrc_rx="接收 RRC", sync="同步模块", sink="接收信号")
-KINDS.update(precomp="预补偿", lowpass="低通滤波")
+KINDS.update(precomp="信道预补偿", compensation="信道补偿", lowpass="低通滤波")
 DEVICE_KINDS = {"noise": "noise","dpd": "dpd", "dac": "adda", "rx_adc": "adda", "filter": "filter",
                 "mixer": "mixer", "downmixer": "mixer", "pa": "pa", "rrc_tx": "filter", "rrc_rx": "filter",
-                "precomp": "filter", "lowpass": "filter"}
+                "precomp": "filter", "compensation": "filter", "lowpass": "filter"}
+PAIRED_FILTER_KINDS = ("precomp", "compensation", "lowpass")
 DUAL_KINDS = ("xpic", "dual_channel", "fastica")
 AWGN_CHANNEL_KINDS = ("channel", "dual_channel")
 SOURCE_KINDS = ("source", "frame_source")
@@ -115,9 +116,12 @@ def default_link(dual=False):
     tx = ("frame_source", "rrc_tx", "dpd", "tx_precomp", "dac", "dac_lowpass", "mixer", "pa")
     if not dual:
         tx += ("channel",)
-    rx = ("downmixer", "rx_precomp", "rx_adc", "adc_lowpass", "rrc_rx", "sync", "sink")
-    special = dict(tx_precomp=("precomp", "发射预补偿"), dac_lowpass=("lowpass", "低通滤波"),
-                   rx_precomp=("precomp", "接收预补偿"), adc_lowpass=("lowpass", "低通滤波"))
+    rx = ("downmixer", "adc_lowpass", "rx_adc", "rx_precomp", "rrc_rx", "sync", "sink")
+    # Retain saved node keys while changing the receiver's role and position.
+    special = dict(tx_precomp=("precomp", "信道预补偿"), dac_lowpass=("lowpass", "低通滤波"),
+                   rx_precomp=("compensation", "信道补偿"), adc_lowpass=("lowpass", "低通滤波"))
+    paired = dict(tx_precomp="dac_lowpass", dac_lowpass="tx_precomp",
+                  rx_precomp="adc_lowpass", adc_lowpass="rx_precomp")
     lanes = ("A", "B") if dual else ("A",)
     for lane_index, lane in enumerate(lanes):
         previous = None
@@ -127,18 +131,21 @@ def default_link(dual=False):
             settings = default_settings(kind)
             if kind == "frame_source":
                 settings.update(lane=lane_index)
-            paired = dict(tx_precomp="dac_lowpass", dac_lowpass="tx_precomp", rx_precomp="adc_lowpass", adc_lowpass="rx_precomp")
             if suffix in paired:
                 settings["paired_node"] = f"{lane}_{paired[suffix]}"
             stages.append(Stage(key, kind, f"{lane} · {label}" if dual else label, settings))
             if dual and column >= len(tx):
-                column += len(DUAL_KINDS)
+                column += 2  # XPIC and the shared wireless channel precede the receivers.
+                if suffix in rx[rx.index("rx_precomp"):]:
+                    column += 1  # FastICA follows the two ADCs.
             positions[key] = [column*180, lane_index*300]
-            if previous and not (dual and kind == "downmixer"):
+            if previous and not (dual and suffix in ("downmixer", "rx_precomp")):
                 edges.append((previous, key))
             previous = key
     if dual:
-        for column, kind in enumerate(DUAL_KINDS, start=len(tx)):
+        joint_positions = (("xpic", len(tx)), ("dual_channel", len(tx)+1),
+                           ("fastica", len(tx)+2+rx.index("rx_precomp")))
+        for kind, column in joint_positions:
             settings = default_settings(kind)
             if kind == "xpic":
                 settings["snr_db"] = 200.
@@ -148,8 +155,9 @@ def default_link(dual=False):
         for port, lane in enumerate(lanes):
             edges.extend(((f"{lane}_pa", "xpic", 0, port),
                           ("xpic", "dual_channel", port, port),
-                          ("dual_channel", "fastica", port, port),
-                          ("fastica", f"{lane}_downmixer", port, 0)))
+                          ("dual_channel", f"{lane}_downmixer", port, 0),
+                          (f"{lane}_rx_adc", "fastica", 0, port),
+                          ("fastica", f"{lane}_rx_precomp", port, 0)))
     return stages, edges, positions
 
 
@@ -299,7 +307,7 @@ def process_stage(stage, incoming, *, noise_stream=0, oscillator_stream=0):
     carrier = incoming.carrier_hz
     notes = []
     added_error = None
-    if stage.kind == "precomp":
+    if stage.kind in ("precomp", "compensation"):
         from .filter_inverse import inverse_taps
         h, delay = inverse_taps(model)
         y = np.convolve(x, h)
@@ -400,15 +408,15 @@ def run_graph(stages, edges, *, target=None, progress=None, cancelled=None):
         if cancelled and cancelled():
             raise InterruptedError("仿真已取消")
         try:
-            if stage.enabled and stage.kind in ("precomp", "lowpass"):
+            if stage.enabled and stage.kind in PAIRED_FILTER_KINDS:
                 mate = by_key.get(stage.settings.get("paired_node"))
-                if mate is not None and mate.kind in ("precomp", "lowpass"):
+                if mate is not None and mate.kind in PAIRED_FILTER_KINDS:
                     if stage.model is None and mate.model is not None:
                         stage = replace(stage, model=mate.model)
                     elif stage.model is not None and mate.model is not None:
                         from .filter_inverse import filter_fingerprint
                         if filter_fingerprint(stage.model) != filter_fingerprint(mate.model):
-                            raise ValueError("预补偿与配对低通须使用同一个低通模型")
+                            raise ValueError("补偿与配对低通须使用同一个低通模型")
             if stage.kind in SOURCE_KINDS:
                 if stage.kind == "frame_source":
                     from .framed_link import frame_source
@@ -431,11 +439,11 @@ def run_graph(stages, edges, *, target=None, progress=None, cancelled=None):
                 if stage.enabled and stage.model is not None:
                     if stage.kind == "dpd":
                         if dpd is not None:
-                            raise ValueError("同一路径上的两级数字预失真之间须有已启用的配对功放")
+                            raise ValueError("同一路径上的两级功放预失真之间须有已启用的配对功放")
                         dpd = stage.model
                     elif stage.kind == "pa" and dpd is not None:
                         if dpd.parameters["fit_info"]["paSignature"] != signature(to_pa(stage.model)):
-                            raise ValueError(f"与上游数字预失真「{dpd.name or '未命名 DPD'}」不配对，请更换模型或旁路 DPD")
+                            raise ValueError(f"与上游功放预失真「{dpd.name or '未命名 DPD'}」不配对，请更换模型或旁路 DPD")
                         dpd = None
                 pending_dpd[stage.key] = dpd
                 outputs[stage.key] = process_stage(stage, outputs[output_key(parent, port)],
@@ -511,6 +519,11 @@ def load_chain(path):
     if not isinstance(data.get("nodes"), list) or not 1 <= len(data["nodes"]) <= 64:
         raise ValueError("模块数量须为 1–64")
     stages, positions = [], {}
+    legacy_names = {
+        ("dpd", "数字预失真（DPD）"): ("dpd", "功放预失真"),
+        ("precomp", "发射预补偿"): ("precomp", "信道预补偿"),
+        ("precomp", "接收预补偿"): ("compensation", "信道补偿"),
+    }
     for n in data["nodes"]:
         if not all(isinstance(n.get(k), str) for k in ("key", "kind", "name")) or not isinstance(n.get("settings"), dict):
             raise ValueError("模块说明无效")
@@ -521,6 +534,11 @@ def load_chain(path):
         if not isinstance(enabled, bool):
             raise ValueError("模块开关状态无效")
         stage = Stage(n["key"], n["kind"], n["name"], n["settings"], model_from_dict(n.get("model")), enabled)
+        prefix = stage.name[:4] if stage.name.startswith(("A · ", "B · ")) else ""
+        label = stage.name[len(prefix):]
+        if (stage.kind, label) in legacy_names:
+            stage.kind, label = legacy_names[stage.kind, label]
+            stage.name = prefix + label
         if stage.kind in AWGN_CHANNEL_KINDS:
             stage.settings = dict(snr_db=stage.settings.get("snr_db", 35.))
         if stage.kind == "source":

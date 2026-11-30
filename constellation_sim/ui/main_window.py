@@ -37,7 +37,7 @@ try:
         QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
         QMessageBox, QPushButton, QProgressBar, QScrollArea, QSlider, QSpinBox, QSplitter,
         QStackedWidget, QStyle, QTableWidget, QTableWidgetItem, QTabBar, QTabWidget,
-        QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QSizePolicy,
+        QToolBar, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QSizePolicy,
         QHeaderView,
     )
 except ImportError as exc:
@@ -104,7 +104,7 @@ class CenteredTabWidget(QWidget):
     currentChanged=Signal(int)
 
     def __init__(self,parent=None):
-        super().__init__(parent);self._buttons=[];self._overlay_navigation=[]
+        super().__init__(parent);self._buttons=[];self._overlay_navigation=[];self._header=None
         layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0);layout.setSpacing(0);self._root_layout=layout
         navigation=QWidget();navigation.setObjectName("centeredTabNavigation");self._navigation=navigation
         nav_layout=QHBoxLayout(navigation);nav_layout.setContentsMargins(8,2,0,2);nav_layout.setSpacing(0);self._nav_layout=nav_layout
@@ -118,11 +118,16 @@ class CenteredTabWidget(QWidget):
         widget.setParent(self);widget.show();widget.raise_();self._overlay_navigation.append(widget)
         QTimer.singleShot(0,self._position_overlay_navigation)
 
+    def setHeaderWidget(self,widget):
+        self._header=widget
+        self._root_layout.insertWidget(0,widget)
+
     def _position_overlay_navigation(self):
         # A hidden navigation widget can retain its old expanded geometry.
         # Using that stale height placed the planning switcher in the middle
         # of the map after the outer workspace tabs were removed.
-        y=(self._navigation.height() if self._navigation.isVisible() else 0)+8
+        header_height=self._header.height() if self._header is not None and self._header.isVisible() else 0
+        y=header_height+(self._navigation.height() if self._navigation.isVisible() else 0)+8
         for widget in self._overlay_navigation:
             if not widget.isVisible():continue
             size=widget.sizeHint();widget.resize(size);widget.move(max(0,(self.width()-widget.width())//2),y);widget.raise_()
@@ -1201,7 +1206,14 @@ class PlanningEvaluationWidget(QWidget):
         self.rain_rate_page=QGroupBox("雨强（当前有效馈电链路，mm/h）");rain_rate_layout=QVBoxLayout(self.rain_rate_page);self.rain_rate_chart=ResultTrendChart("rain_rate");rain_rate_layout.addWidget(self.rain_rate_chart,1)
         self.rain_fade_page=QGroupBox("实际雨衰（当前有效馈电链路，dB）");rain_fade_layout=QVBoxLayout(self.rain_fade_page);self.rain_fade_chart=ResultTrendChart("rain_fade");rain_fade_layout.addWidget(self.rain_fade_chart,1)
         weather_layout.addWidget(self.rain_rate_page,1);weather_layout.addWidget(self.rain_fade_page,1)
-        chart_page.addTab(traffic_page,"业务与时延");self.priority_tab_index=chart_page.addTab(priority_page,"重点区域业务情况");chart_page.addTab(weather_page,"雨场与雨衰")
+        # Keep chart minimum heights inside a scrollable viewport so hidden
+        # evaluation tabs cannot force the main window past the screen height.
+        for page,title in ((traffic_page,"业务与时延"),(priority_page,"重点区域业务情况"),(weather_page,"雨场与雨衰")):
+            scroll=QScrollArea();scroll.setObjectName("evaluationChartScroll")
+            scroll.setWidgetResizable(True);scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+            scroll.setWidget(page)
+            index=chart_page.addTab(scroll,title)
+            if page is priority_page:self.priority_tab_index=index
         self.chart_tabs=chart_page;chart_page.setTabVisible(self.priority_tab_index,False)
         event_page=QGroupBox("关键变化与影响");event_layout=QVBoxLayout(event_page);event_layout.setContentsMargins(8,8,8,8)
         self.events=QTableWidget(0,6);self.events.setHorizontalHeaderLabels(["时刻","影响来源","输入状态","规划/调度响应","结果影响","结论"]);PlanningResultsWidget._style_table(self.events);event_layout.addWidget(self.events,1)
@@ -3678,7 +3690,9 @@ class MainWindow(QMainWindow):
         for selector in (self.planning_results.gateway_scope,self.planning_resources.gateway_scope,self.planning_evaluation.gateway_scope):
             selector.currentChanged.connect(lambda _index,source=selector:self._sync_result_gateway_scope(source))
         self.planning_tabs.addTab(planning_map,"调度态势")
-        self.planning_tabs.addTab(self.planning_results,"规划方案")
+        plan_scroll=QScrollArea();plan_scroll.setWidgetResizable(True)
+        plan_scroll.setFrameShape(QScrollArea.Shape.NoFrame);plan_scroll.setWidget(self.planning_results)
+        self.planning_tabs.addTab(plan_scroll,"规划方案")
         self.planning_tabs.addTab(self.planning_resources,"调度执行")
         self.planning_tabs.addTab(self.planning_evaluation,"效能评估")
         self.planning_tabs.addTab(input_map,"拓扑与业务")
@@ -3722,6 +3736,8 @@ class MainWindow(QMainWindow):
                 self._workspace_groups["calculation"].append(view_tabs.addTab(page,title))
             for title,page in create_simulation_pages(view_tabs):
                 self._workspace_groups["simulation"].append(view_tabs.addTab(page,title))
+                if hasattr(page,"model_requested"):
+                    page.model_requested.connect(self._open_channel_model)
         except Exception as exc:
             for group in ("calculation","simulation"):
                 error_page=QLabel(f"链路工程加载失败\n{type(exc).__name__}: {exc}");error_page.setAlignment(Qt.AlignmentFlag.AlignCenter);error_page.setStyleSheet("color:#ff7b89;font-size:14px")
@@ -3774,7 +3790,10 @@ class MainWindow(QMainWindow):
         self.right_panel_action=self._action("参数页",QStyle.StandardPixmap.SP_FileDialogContentsView,lambda:self._switch_primary_workspace("constellation",1)); self.right_panel_action.setVisible(False)
         view_menu.addSeparator(); view_menu.addAction(self.left_panel_action)
         help_menu=self.menuBar().addMenu("帮助"); help_menu.addAction(about_action)
-        toolbar=self.addToolBar("常用命令"); toolbar.setObjectName("mainToolbar"); toolbar.setMovable(True); toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        toolbar=QToolBar("星座仿真",view_tabs);self.constellation_toolbar=toolbar
+        toolbar.setObjectName("mainToolbar");toolbar.setMovable(False);toolbar.setFloatable(False)
+        toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        view_tabs.setHeaderWidget(toolbar)
         icon_dir=Path(__file__).with_name("assets")
         for action,name in ((import_scene,"tle-import.svg"),(export_scene,"export.svg"),(run_all_action,"run.svg"),(prepare_action,"prepare-data.svg"),(offline_plan_action,"offline-plan.svg"),(run_action,"run.svg"),(pause_action,"pause.svg"),(stop_action,"stop.svg"),(save_simulation_data_action,"export.svg"),(export_action,"export.svg"),(export_tables_action,"export.svg")):
             icon_file=icon_dir/name
@@ -3840,6 +3859,7 @@ class MainWindow(QMainWindow):
         indexes=groups.get(key,[])
         if not indexes:return
         self._active_primary_workspace=key
+        self.constellation_toolbar.setVisible(key=="constellation")
         for group_indexes in groups.values():
             for index in group_indexes:
                 if index < len(self.view_tabs._buttons):self.view_tabs._buttons[index].setVisible(index in indexes)
@@ -3854,7 +3874,14 @@ class MainWindow(QMainWindow):
         self.project_drawer.hide();self.project_panel.setProperty("drawerExpanded",False);self._enforce_splitter_layout()
         self.view_tabs._position_overlay_navigation()
 
+    def _open_channel_model(self,model):
+        index=self._workspace_groups["simulation"][0]
+        channel=self.view_tabs._stack.widget(index)
+        channel.open_model(model)
+        self._switch_primary_workspace("simulation",0,True)
+
     def _central_workspace_changed(self,index):
+        self.constellation_toolbar.setVisible(index in self._workspace_groups.get("constellation",[]))
         if index in getattr(self,"_property_workspace_indexes",[])[:5]:self._refresh_parameter_actions()
         is_planning=index==getattr(self,"_result_workspace_index",-1)
         self.workspace_context_nav.setCurrentIndex(0);self.workspace_context_nav.setVisible(is_planning);self.view_tabs._position_overlay_navigation()

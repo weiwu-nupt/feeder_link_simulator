@@ -251,13 +251,15 @@ def calc_city_columns(vals: dict, stats) -> list[dict]:
     freq = _fv(vals.get("工作频率", "39"))
     elev = _fv(vals.get("地面站仰角", "10"))
     h_s  = _fv(vals.get("地面站海拔", "0.0"))
+    pol  = _fv(vals.get("极化倾角", "45"))
 
     # L_eff 依赖 gamma_R(R001) 和频率（P.618-14 步骤6-8）
     from .rain_attenuation import calc_specific_attenuation as _csa
-    g_arr0, _, _ = _csa(freq, np.array([stats.R001]), elev, 45.0)
+    g_arr0, _, _ = _csa(freq, np.array([stats.R001]), elev, pol)
     gamma_R_001 = float(g_arr0[0])
     L_eff = calc_effective_path_length(
-        stats.rain_height_km, h_s, elev, stats.R001, stats.lat,
+        rain_height_km=stats.rain_height_km, station_altitude_km=h_s,
+        elevation_deg=elev, R001=stats.R001, polarization_deg=pol, lat=stats.lat,
         freq_ghz=freq, gamma_R=gamma_R_001)
 
     results = []
@@ -282,7 +284,8 @@ def calc_custom_column(vals: dict, rain_rate: float,
         pol2  = _fv(vals.get("极化倾角", "45"))
         g2, _, _ = _csa2(freq2, np.array([R001]), elev, pol2)
         L_eff = calc_effective_path_length(
-            rain_height_km, h_s, elev, R001, lat,
+            rain_height_km=rain_height_km, station_altitude_km=h_s,
+            elevation_deg=elev, R001=R001, polarization_deg=pol2, lat=lat,
             freq_ghz=freq2, gamma_R=float(g2[0]))
     else:
         theta = math.radians(max(elev, 5.0))
@@ -392,8 +395,10 @@ class RainPlotDialog(QDialog):
                 s.freq_ghz, np.array([R]), s.elevation_deg, 45.0)
             gamma_i = float(g_arr[0])
             L = calc_effective_path_length(
-                s.rain_height_km, 0.0, s.elevation_deg, s.freq_ghz, np.array([R]))
-            A_i = gamma_i * float(L[0]) if hasattr(L, "__len__") else gamma_i * float(L)
+                rain_height_km=s.rain_height_km, station_altitude_km=0.0,
+                elevation_deg=s.elevation_deg, R001=R, polarization_deg=45.0,
+                lat=s.lat, freq_ghz=s.freq_ghz, gamma_R=gamma_i)
+            A_i = gamma_i * L
             A_curve[i] = A_i
             xpd_res = calc_xpd_rain(A_i, s.freq_ghz, s.elevation_deg,
                                      tau_deg=45.0, sigma_deg=5.0)
@@ -561,11 +566,12 @@ class RainFreqDialog(QDialog):
             g_arr, _, _ = calc_specific_attenuation(
                 f, np.array([R]), el, tau)
             gamma_i = float(g_arr[0])
-            # 用 R 作为 R001，调用用户版本签名（freq_ghz, rain_rate 为 numpy数组）
+            # 以当前雨强作为路径折减计算的参考雨强。
             L = calc_effective_path_length(
-                hr, 0.0, el, f, np.array([R]))
-            L_val = float(L[0]) if hasattr(L, "__len__") else float(L)
-            A_arr[i] = gamma_i * L_val
+                rain_height_km=hr, station_altitude_km=0.0,
+                elevation_deg=el, R001=R, polarization_deg=tau,
+                freq_ghz=f, gamma_R=gamma_i)
+            A_arr[i] = gamma_i * L
 
         fig = self.canvas.figure
         fig.clf()
@@ -584,8 +590,11 @@ class RainFreqDialog(QDialog):
 
         # 标注中心频率处的雨衰值
         g_fc, _, _ = calc_specific_attenuation(fc, np.array([R]), el, tau)
-        L_fc = calc_effective_path_length(hr, 0.0, el, fc, np.array([R]))
-        A_fc = float(g_fc[0]) * (float(L_fc[0]) if hasattr(L_fc, "__len__") else float(L_fc))
+        L_fc = calc_effective_path_length(
+            rain_height_km=hr, station_altitude_km=0.0,
+            elevation_deg=el, R001=R, polarization_deg=tau,
+            freq_ghz=fc, gamma_R=float(g_fc[0]))
+        A_fc = float(g_fc[0]) * L_fc
         ax.annotate(
             f"A(fc)={A_fc:.3f} dB",
             xy=(fc, A_fc), xytext=(12, 10),

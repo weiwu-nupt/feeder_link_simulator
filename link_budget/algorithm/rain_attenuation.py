@@ -101,7 +101,7 @@ def calc_effective_path_length(rain_height_km, station_altitude_km,
 
     # 步骤5: γ_R（用 R001 计算，或由外部传入）
     if gamma_R is None:
-        # 调用 P.838-3 计算 γ_R(R001)，极化取 45°（圆极化，保守值）
+        # 按指定极化计算参考雨强 R001 对应的比衰减。
         g_arr, _, _ = calc_specific_attenuation(
             freq_ghz, np.array([R001]), elevation_deg, polarization_deg)
         gamma_R = float(g_arr[0])
@@ -204,7 +204,8 @@ def compute_rain_attenuation(
             freq_ghz, np.array([R001]), elevation_deg, polarization_deg)
         gamma_R_001 = float(g_001[0])
         L_val = calc_effective_path_length(
-            rain_height_km, station_alt_km, elevation_deg, polarization_deg, R001, lat,
+            rain_height_km=rain_height_km, station_altitude_km=station_alt_km,
+            elevation_deg=elevation_deg, R001=R001, polarization_deg=polarization_deg, lat=lat,
             freq_ghz=freq_ghz, gamma_R=gamma_R_001)
     else:
         theta  = math.radians(max(elevation_deg, 5.0))
@@ -241,7 +242,8 @@ def compute_rain_statistics(
 
     # 步骤6-8: L_eff（依赖 freq_ghz 和 gamma_R）
     L_eff = calc_effective_path_length(
-        rain_height_km, station_alt_km, elevation_deg, polarization_deg, R001, lat,
+        rain_height_km=rain_height_km, station_altitude_km=station_alt_km,
+        elevation_deg=elevation_deg, R001=R001, polarization_deg=polarization_deg, lat=lat,
         freq_ghz=freq_ghz, gamma_R=gamma_001)
 
     # 步骤9: A(0.01%) = γ_R(R001) × L_eff

@@ -1,7 +1,7 @@
 """Readable waveform blocks and direct canvas panning for NodeGraphQt."""
 
 import html
-from PySide6.QtCore import QEvent, QObject, QPoint, QRectF, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPen, QTextOption
 from PySide6.QtWidgets import QGraphicsTextItem
 from NodeGraphQt.qgraphics.node_base import NodeItem
@@ -98,12 +98,16 @@ class WaveformNodeItem(NodeItem):
 
 
 class CanvasPanFilter(QObject):
+    node_context_requested = Signal(str, object)
+
     def __init__(self, viewer):
         super().__init__(viewer)
         self.viewer = viewer
         self.dragging = False
         self.last = QPoint()
+        self.press_position = QPoint()
         self.moved = False
+        self.context_node_id = None
         viewer.viewport().installEventFilter(self)
 
     def eventFilter(self, obj, event):
@@ -113,7 +117,15 @@ class CanvasPanFilter(QObject):
             empty = self.viewer.itemAt(point) is None
             if event.button() == Qt.MouseButton.RightButton or (
                     event.button() == Qt.MouseButton.LeftButton and empty and not event.modifiers()):
+                self.context_node_id = None
+                if event.button() == Qt.MouseButton.RightButton:
+                    item = self.viewer.itemAt(point)
+                    while item is not None and not isinstance(item, WaveformNodeItem):
+                        item = item.parentItem()
+                    if item is not None:
+                        self.context_node_id = item.id
                 self.dragging, self.moved, self.last = True, False, point
+                self.press_position = point
                 self.viewer.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
                 return True
         elif kind == QEvent.Type.MouseMove and self.dragging:
@@ -121,14 +133,19 @@ class CanvasPanFilter(QObject):
             delta = self.viewer.mapToScene(self.last)-self.viewer.mapToScene(point)
             rect = self.viewer.scene_rect()
             self.viewer.set_scene_rect([rect[0]+delta.x(), rect[1]+delta.y(), rect[2], rect[3]])
-            self.moved |= (point-self.last).manhattanLength() > 1
+            self.moved |= (point-self.press_position).manhattanLength() > 3
             self.last = point
             return True
         elif kind == QEvent.Type.MouseButtonRelease and self.dragging:
             self.dragging = False
             self.viewer.viewport().unsetCursor()
+            if event.button() == Qt.MouseButton.RightButton and not self.moved and self.context_node_id:
+                point = self.viewer.viewport().mapToGlobal(event.position().toPoint())
+                self.node_context_requested.emit(self.context_node_id, point)
+                self.moved = True  # Suppress the viewer's subsequent native context menu.
+            self.context_node_id = None
             return True
-        elif kind == QEvent.Type.ContextMenu and self.moved:
+        elif kind == QEvent.Type.ContextMenu and (self.moved or self.dragging):
             self.moved = False
             return True
         return super().eventFilter(obj, event)

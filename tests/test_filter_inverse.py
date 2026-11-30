@@ -47,14 +47,17 @@ class FilterInverseTests(unittest.TestCase):
         by_key = {s.key: s for s in stages}
         for prefix, converter, suffix in (("tx", "dac", "dac"), ("rx", "rx_adc", "adc")):
             pre, lp = f"A_{prefix}_precomp", f"A_{suffix}_lowpass"
-            self.assertIn((pre, f"A_{converter}"), edges)
-            self.assertIn((f"A_{converter}", lp), edges)
+            chain = (pre, f"A_{converter}", lp) if prefix == "tx" else (lp, f"A_{converter}", pre)
+            self.assertIn((chain[0], chain[1]), edges)
+            self.assertIn((chain[1], chain[2]), edges)
+            self.assertEqual(by_key[pre].name, "信道预补偿" if prefix == "tx" else "信道补偿")
             self.assertEqual(by_key[pre].settings["paired_node"], lp)
             # Only one side loaded: execution resolves the other without mutating it.
             by_key[lp].model = lowpass()
         by_key["A_channel"].settings["snr_db"] = 200.
         outputs = run_graph(stages, edges)
         self.assertIsNone(by_key["A_tx_precomp"].model)
+        self.assertIsNone(by_key["A_rx_precomp"].model)
         self.assertGreater(len(outputs["A_dac_lowpass"].x), len(outputs["A_rrc_tx"].x))
         np.testing.assert_array_equal(outputs["A_sink"].decoded_bits, outputs["A_frame_source"].context.bits)
         pa = business_output(outputs["A_pa"], "pa")

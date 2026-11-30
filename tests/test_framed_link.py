@@ -79,11 +79,21 @@ class FramedLinkTests(unittest.TestCase):
 
     def test_legacy_rrc_settings_migrate_to_saved_model(self):
         stages, edges, positions = default_link()
+        by_key = {s.key: s for s in stages}
+        by_key["A_dpd"].name = "数字预失真（DPD）"
+        by_key["A_tx_precomp"].name = "发射预补偿"
+        by_key["A_rx_precomp"].name = "接收预补偿"
+        by_key["A_rx_precomp"].kind = "precomp"
         next(s for s in stages if s.kind == "rrc_tx").settings.update(sps=8, rolloff=.35, span=10)
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/"legacy.json"
             save_chain(path, stages, edges, positions)
             loaded, edges, _ = load_chain(path)
+        by_key = {s.key: s for s in loaded}
+        self.assertEqual(by_key["A_dpd"].name, "功放预失真")
+        self.assertEqual(by_key["A_tx_precomp"].name, "信道预补偿")
+        self.assertEqual(by_key["A_rx_precomp"].name, "信道补偿")
+        self.assertEqual(by_key["A_rx_precomp"].kind, "compensation")
         rrc = next(s for s in loaded if s.kind == "rrc_tx")
         self.assertEqual(rrc.settings, {})
         self.assertEqual(rrc.model.parameters["sps"], 8)
@@ -226,8 +236,12 @@ class FramedLinkTests(unittest.TestCase):
         self.assertLess(correlation, .02)
 
     def test_dual_channel_ports_scheme_and_joint_bypass(self):
+        from test_filter_inverse import lowpass
         stages, edges, positions = configured_link(True)
         next(s for s in stages if s.kind == "xpic").settings["delay_b"] = .5
+        for stage in stages:
+            if stage.key in ("A_adc_lowpass", "B_adc_lowpass"):
+                stage.model = lowpass()
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/"dual.json"
             save_chain(path, stages, edges, positions)
@@ -239,10 +253,16 @@ class FramedLinkTests(unittest.TestCase):
             with self.subTest(lane=lane):
                 self.assertEqual(parents["xpic"][port], (f"{lane}_pa", 0))
                 self.assertEqual(parents[channel][port], ("xpic", port))
-                self.assertEqual(parents["fastica"][port], (channel, port))
-                self.assertEqual(parents[f"{lane}_downmixer"][0], ("fastica", port))
+                self.assertEqual(parents[f"{lane}_downmixer"][0], (channel, port))
+                self.assertEqual(parents[f"{lane}_adc_lowpass"][0], (f"{lane}_downmixer", 0))
+                self.assertEqual(parents[f"{lane}_rx_adc"][0], (f"{lane}_adc_lowpass", 0))
+                self.assertEqual(parents["fastica"][port], (f"{lane}_rx_adc", 0))
+                self.assertEqual(parents[f"{lane}_rx_precomp"][0], ("fastica", port))
+                self.assertEqual(parents[f"{lane}_rrc_rx"][0], (f"{lane}_rx_precomp", 0))
                 self.assertLess(positions["xpic"][0], positions[channel][0])
-                self.assertLess(positions[channel][0], positions["fastica"][0])
+                path = [channel, f"{lane}_downmixer", f"{lane}_adc_lowpass", f"{lane}_rx_adc",
+                        "fastica", f"{lane}_rx_precomp", f"{lane}_rrc_rx", f"{lane}_sync", f"{lane}_sink"]
+                self.assertEqual([positions[key][0] for key in path], sorted(positions[key][0] for key in path))
         out = run_graph(stages, edges)
         for lane in ("A", "B"):
             with self.subTest(lane=lane):

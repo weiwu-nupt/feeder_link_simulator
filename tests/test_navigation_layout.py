@@ -84,6 +84,47 @@ class NavigationLayoutTests(unittest.TestCase):
             w.showNormal()
             w.hide()
 
+    def test_evaluation_charts_scroll_without_increasing_main_window_height(self):
+        w = self.window
+        w.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        try:
+            w.showNormal()
+            w.resize(1536, 600)
+            w._switch_primary_workspace("calculation", 1, True)
+            self.app.processEvents()
+            self.assertEqual(w.height(), 600)
+            self.assertLess(w.minimumSizeHint().height(), 600)
+            w._switch_primary_workspace("constellation", 0, True)
+            w.planning_tabs.setCurrentIndex(3)
+            charts = w.planning_evaluation.chart_tabs
+            charts.setTabVisible(w.planning_evaluation.priority_tab_index, True)
+            for index in range(charts.count()):
+                charts.setCurrentIndex(index)
+                self.app.processEvents()
+                self.assertEqual(w.height(), 600)
+                scroll = charts.currentWidget()
+                self.assertTrue(scroll.widgetResizable())
+                self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
+        finally:
+            w.hide()
+
+    def test_simulation_toolbar_belongs_only_to_constellation_workspace(self):
+        w = self.window
+        w.hide()
+        toolbar = w.constellation_toolbar
+        self.assertIs(toolbar.parentWidget(), w.view_tabs)
+        self.assertEqual(w.toolBarArea(toolbar), Qt.ToolBarArea.NoToolBarArea)
+        self.assertFalse(toolbar.isMovable())
+        for key, indexes in w._workspace_groups.items():
+            for local_index, page_index in enumerate(indexes):
+                w._switch_primary_workspace(key, local_index, True)
+                self.assertEqual(toolbar.isHidden(), key != "constellation")
+        # Direct changes to the central page must also update the command row.
+        for key in ("constellation", "calculation", "simulation", "constellation"):
+            w.view_tabs.setCurrentIndex(w._workspace_groups[key][0])
+            self.assertEqual(toolbar.isHidden(), key != "constellation")
+        w._switch_primary_workspace("constellation", 0, True)
+
 
 if __name__ == "__main__":
     unittest.main()

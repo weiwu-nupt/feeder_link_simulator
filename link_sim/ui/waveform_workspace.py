@@ -8,7 +8,7 @@ import numpy as np
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, Signal, QTimer
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
-    QFormLayout, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit,
+    QFormLayout, QHBoxLayout, QLabel, QMenu, QMessageBox, QPlainTextEdit,
     QPushButton, QScrollArea, QSplitter, QVBoxLayout, QWidget,
 )
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
@@ -24,7 +24,7 @@ except ImportError as exc:
                       "python -m pip install --upgrade -r requirements.txt") from exc
 
 from link_sim.algorithm.waveform_chain import (
-    Stage, Wave, KINDS, DEVICE_KINDS, DUAL_KINDS, AWGN_CHANNEL_KINDS, SOURCE_KINDS,
+    Stage, Wave, KINDS, DEVICE_KINDS, PAIRED_FILTER_KINDS, DUAL_KINDS, AWGN_CHANNEL_KINDS, SOURCE_KINDS,
     OBSERVATION_KINDS, MAX_SAMPLES, default_link,
     default_settings, edge_parts, export_wave, output_key, upstream_graph,
     import_source, load_chain, model_from_dict, model_to_dict, order_graph,
@@ -61,7 +61,7 @@ class SourceNode(SignalNode):
 
 
 class DPDNode(SignalNode):
-    NODE_NAME, KIND = "数字预失真（DPD）", "dpd"
+    NODE_NAME, KIND = "功放预失真", "dpd"
 
 
 class DACNode(SignalNode):
@@ -73,7 +73,11 @@ class FilterNode(SignalNode):
 
 
 class PrecompensationNode(SignalNode):
-    NODE_NAME, KIND = "预补偿", "precomp"
+    NODE_NAME, KIND = "信道预补偿", "precomp"
+
+
+class CompensationNode(SignalNode):
+    NODE_NAME, KIND = "信道补偿", "compensation"
 
 
 class LowpassNode(SignalNode):
@@ -149,7 +153,7 @@ class ReceiverNode(SignalNode):
 
 
 NODE_CLASSES = {cls.KIND: cls for cls in (
-    SourceNode, DPDNode, DACNode, FilterNode, PrecompensationNode, LowpassNode, MixerNode, PANode, GainNode, FrequencyNode, NoiseNode, NoiseFloorNode,
+    SourceNode, DPDNode, DACNode, FilterNode, PrecompensationNode, CompensationNode, LowpassNode, MixerNode, PANode, GainNode, FrequencyNode, NoiseNode, NoiseFloorNode,
     FramedSourceNode, TransmitRRCNode, ChannelNode, DualChannelNode, XPICNode, FastICANode, DownmixerNode,
     ReceiveADCNode, ReceiveRRCNode, SynchronizationNode, ReceiverNode)}
 
@@ -261,7 +265,7 @@ class StageDialog(QDialog):
             self.details.setReadOnly(True)
             content.addWidget(self.details, 1)
         if stage.kind in DEVICE_KINDS:
-            hint_kind = {"rx_adc": "dac", "downmixer": "mixer", "rrc_tx": "filter", "rrc_rx": "filter", "lowpass": "filter"}.get(stage.kind, stage.kind)
+            hint_kind = {"rx_adc": "dac", "downmixer": "mixer", "rrc_tx": "filter", "rrc_rx": "filter", "lowpass": "filter", "compensation": "precomp"}.get(stage.kind, stage.kind)
             hint = QLabel({
                 "dpd": "在时域处理复数 I/Q。请在下游功放节点加载与训练时配对的功放模型。",
                 "dac": "等效噪声使用原模型的估计量化噪声基底，自动匹配链路采样率；不叠加杂散。",
@@ -334,8 +338,8 @@ class StageDialog(QDialog):
                     f"每码元采样点：{p['sps']}\n滚降系数：{p['beta']:g}\n跨度：{p['span']} 个码元\n"
                     f"抽头数：{len(model.arrays.get('h', model.arrays.get('b', [])))}\n\n"
                     "参数和抽头由加载的模型提供。\n实际采样率 = 码元速率 × 每码元采样点。")
-            if stage.kind == "precomp":
-                self.details.appendPlainText("\n预补偿 = 对应低通 H(f) 的通带逆响应，时域卷积实现；最大补偿 20 dB，深阻带不反演。")
+            if stage.kind in ("precomp", "compensation"):
+                self.details.appendPlainText("\n补偿采用对应低通 H(f) 的通带逆响应，时域卷积实现；最大补偿 20 dB，深阻带不反演。")
         elif imported:
             self.model_label.setText(f"外部波形：{stage.settings.get('filename', '')} · {len(stage.settings['iq']):,} 点")
             self.details.setPlainText("保留文件 I/Q 幅度；文件中的 sampleRate 优先作为初始采样率。\n"
@@ -359,14 +363,15 @@ class StageDialog(QDialog):
                 "xpic": "双路共享时间轴；2×2 交叉极化耦合。XPD 按发射 A/B 极化分别配置。",
                 "fastica": "两路联合估计复数瞬时分离矩阵；以已知同步头定位训练窗口。\n"
                            "适用于近似独立、非高斯源及瞬时满秩混合；退化或未收敛时报告失败。",
-                "dpd": "加载数字预失真模型后，使用保存的多项式系数生成预失真 I/Q。",
+                "dpd": "加载功放预失真模型后，使用保存的多项式系数生成预失真 I/Q。",
                 "source": "未编码随机符号，矩形脉冲。实际编码调制信号请通过 I/Q 文件导入。",
                 "dac": "请从原 ADC/DAC 模型库加载器件模型。未加载时为理想直通。\n"
                        "读取模型的估计量化噪声基底，换算噪声功率；链路输出 = 链路输入 + 等效噪声。\n"
                        "自动匹配链路采样率，忽略杂散。原模型参数不在此修改。",
                 "filter": "加载滤波器模型后，使用其冲激响应 h[n] 或递推系数计算输出。",
-                "lowpass": "选择低通模型；与配对的预补偿节点同步使用同一个模型。",
+                "lowpass": "选择低通模型；与配对的信道预补偿或信道补偿节点同步使用同一个模型。",
                 "precomp": "选择对应低通模型，自动计算 H(f) 的通带逆响应。与配对低通节点共用模型，可各自 Bypass。",
+                "compensation": "在接收端 ADC 后补偿配对低通的通带响应；双极化时接在 FastICA 后。与配对低通共用模型，可各自 Bypass。",
                 "mixer": "加载混频器模型后，应用已保存的相噪锚点。",
                 "pa": "加载功放 MP/GMP 模型后，使用保存的辨识系数计算输出。",
                 "noise": "加载底噪模型后，以绝对噪声密度生成复高斯噪声并叠加到输入。",
@@ -406,7 +411,7 @@ class StageDialog(QDialog):
         if self.stage.kind in ("rrc_tx", "rrc_rx"):
             from link_sim.algorithm.rrc_stage import SavedRRC
             SavedRRC(model)
-        if self.stage.kind in ("precomp", "lowpass"):
+        if self.stage.kind in PAIRED_FILTER_KINDS:
             from link_sim.algorithm.filter_inverse import validate_lowpass
             validate_lowpass(model)
         self.stage.model = model
@@ -492,6 +497,8 @@ class ChainWorker(QRunnable):
 
 
 class WaveformWorkspace(QDialog):
+    model_requested = Signal(object)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         fonts = {f.name for f in font_manager.fontManager.ttflist}
@@ -543,6 +550,8 @@ class WaveformWorkspace(QDialog):
         self.graph.set_grid_color(21, 43, 60)
         self.graph.set_pipe_style(1)
         self.pan_filter = CanvasPanFilter(self.graph.viewer())
+        self.model_context_menu = QMenu(self)
+        self.pan_filter.node_context_requested.connect(self.show_model_context_menu)
         splitter = QSplitter(Qt.Orientation.Vertical)
         self.graph.widget.setMinimumHeight(240)
         splitter.addWidget(self.graph.widget)
@@ -582,7 +591,7 @@ class WaveformWorkspace(QDialog):
         splitter.setSizes([360, 330])
         root.addWidget(splitter, 1)
         hint = QLabel("拖动空白处、右键或中键平移画布；滚轮缩放，Shift 拖动框选。\n"
-                      "预补偿 → DAC/ADC → 低通滤波；各级可 Bypass。仅观察和导出发射、功放及接收业务信号。")
+                      "双击模块配置模型；各级可 Bypass。观察和导出发射、功放及接收业务信号。")
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#7896ab;font-size:11px")
         root.addWidget(hint)
@@ -600,7 +609,7 @@ class WaveformWorkspace(QDialog):
     def property_changed(self, node, name, value):
         # Selection, layout and node colors must not discard computed waveforms.
         if name in ("device_model", "settings", "disabled") and isinstance(node, SignalNode):
-            if name == "device_model" and not self._syncing_pair and node.KIND in ("precomp", "lowpass"):
+            if name == "device_model" and not self._syncing_pair and node.KIND in PAIRED_FILTER_KINDS:
                 mate = self.graph.get_node_by_id(node.get_property("settings").get("paired_node"))
                 if mate is not None and mate.get_property("device_model") != value:
                     self._syncing_pair = True
@@ -699,7 +708,7 @@ class WaveformWorkspace(QDialog):
             if settings.get("paired_node") in nodes:
                 node.set_property("settings", dict(settings, paired_node=nodes[settings['paired_node']].id), push_undo=False)
         for node in nodes.values():
-            if node.KIND in ("precomp", "lowpass") and node.get_property("device_model") is not None:
+            if node.KIND in PAIRED_FILTER_KINDS and node.get_property("device_model") is not None:
                 mate = self.graph.get_node_by_id(node.get_property("settings").get("paired_node"))
                 if mate is not None and mate.get_property("device_model") is None:
                     mate.set_property("device_model", copy.deepcopy(node.get_property("device_model")), push_undo=False)
@@ -718,6 +727,31 @@ class WaveformWorkspace(QDialog):
                 self.select_node(node)
         except Exception as exc:
             QMessageBox.warning(self, "模块配置失败", str(exc))
+
+    def show_model_context_menu(self, node_id, global_position):
+        self.model_context_menu.close()
+        self.model_context_menu.clear()
+        node = self.graph.get_node_by_id(node_id)
+        if (self.worker or not isinstance(node, SignalNode) or node.KIND not in DEVICE_KINDS
+                or node.get_property("device_model") is None):
+            return
+        action = self.model_context_menu.addAction("跳转到信道仿真")
+        action.triggered.connect(lambda: self.open_channel_model(node_id))
+        self.model_context_menu.popup(global_position)
+
+    def open_channel_model(self, node_id):
+        node = self.graph.get_node_by_id(node_id)
+        if self.worker or not isinstance(node, SignalNode):
+            return
+        try:
+            model = model_from_dict(node.get_property("device_model"))
+            if model is None:
+                return
+            if model.kind != DEVICE_KINDS.get(node.KIND):
+                raise ValueError("模型类型与模块不匹配")
+            self.model_requested.emit(model)
+        except Exception as exc:
+            QMessageBox.warning(self, "打开信道模型失败", str(exc))
 
     def reset_chain(self):
         if self.worker:

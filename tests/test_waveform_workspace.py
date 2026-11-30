@@ -145,7 +145,7 @@ class WaveformWorkspaceTests(unittest.TestCase):
         self.assertEqual(len(w.figure.axes), 3)
 
     def test_device_configuration_only_loads_models(self):
-        for kind in ("dpd", "filter", "mixer", "pa", "rrc_tx", "rrc_rx", "precomp", "lowpass", "noise"):
+        for kind in ("dpd", "filter", "mixer", "pa", "rrc_tx", "rrc_rx", "precomp", "compensation", "lowpass", "noise"):
             with self.subTest(kind=kind):
                 dialog = StageDialog(Stage(kind, kind, kind, dict(cutoff=1., gain_db=6.)), self.workspace)
                 self.assertFalse(dialog.findChildren(QDoubleSpinBox))
@@ -317,6 +317,12 @@ class WaveformWorkspaceTests(unittest.TestCase):
                 self.assertRegex(node.name(), r"^[AB] · ")
             if node.KIND == "lowpass":
                 self.assertRegex(node.view.text_item.toPlainText(), r"^[AB] · 低通滤波$")
+            if node.KIND == "dpd":
+                self.assertRegex(node.name(), r"^[AB] · 功放预失真$")
+            if node.KIND == "precomp":
+                self.assertRegex(node.name(), r"^[AB] · 信道预补偿$")
+            if node.KIND == "compensation":
+                self.assertRegex(node.name(), r"^[AB] · 信道补偿$")
         self.assertEqual(w.point.count(), 6)
         labels = {button.text() for button in w.findChildren(QPushButton) if button.isVisibleTo(w)}
         self.assertFalse(labels & {"添加模块", "配置所选…", "删除所选", "1:1", "取消"})
@@ -358,6 +364,10 @@ class WaveformWorkspaceTests(unittest.TestCase):
         self.assertFalse(pre.view.applied)
         self.assertIn("Bypass", pre.view.toolTip())
         self.assertFalse(pre.view._x_item.isVisible())
+        compensation = next(n for n in w.graph.all_nodes() if n.KIND == "compensation")
+        receive_lowpass = w.graph.get_node_by_id(compensation.get_property("settings")["paired_node"])
+        compensation.set_property("device_model", model_to_dict(model))
+        self.assertEqual(receive_lowpass.get_property("device_model")["name"], model.name)
         with tempfile.TemporaryDirectory() as folder:
             path = str(Path(folder)/"paired.json")
             with patch("link_sim.ui.waveform_workspace.QFileDialog.getSaveFileName", return_value=(path, "")):
@@ -368,6 +378,11 @@ class WaveformWorkspaceTests(unittest.TestCase):
         mate = w.graph.get_node_by_id(pre.get_property("settings")["paired_node"])
         self.assertIsNotNone(mate)
         self.assertEqual(mate.get_property("settings")["paired_node"], pre.id)
+        compensation = next(n for n in w.graph.all_nodes() if n.KIND == "compensation")
+        receive_lowpass = w.graph.get_node_by_id(compensation.get_property("settings")["paired_node"])
+        self.assertEqual(compensation.name(), "信道补偿")
+        self.assertEqual(receive_lowpass.get_property("settings")["paired_node"], compensation.id)
+        self.assertEqual(receive_lowpass.get_property("device_model")["name"], model.name)
 
     def test_zoomed_canvas_pans_with_blank_left_and_right_drag(self):
         w = self.workspace
@@ -456,7 +471,8 @@ class WaveformWorkspaceTests(unittest.TestCase):
             dpd = next(s for s in stages if s.kind == "dpd")
             dac = next(s for s in stages if s.kind == "dac")
             self.assertFalse(dpd.enabled)
-            precomp = next(s for s in stages if s.kind == "precomp" and "发射" in s.name)
+            precomp = next(s for s in stages if s.kind == "precomp")
+            self.assertEqual(precomp.name, "信道预补偿")
             self.assertIn((dpd.key, precomp.key), edges)
             self.assertIn((precomp.key, dac.key), edges)
             w.run_chain()
