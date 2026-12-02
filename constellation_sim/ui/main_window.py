@@ -66,7 +66,7 @@ from constellation_sim.algorithm.result_store import ResultStore
 from constellation_sim.ui.web_bridge import MapBridge
 from constellation_sim.algorithm.traffic_model import TrafficCell, TrafficModel, TrafficModelConfig, calculate_visibility
 from constellation_sim.algorithm.traffic_preprocess import load_cells_csv
-from constellation_sim.algorithm.planning import SlowFastLoopPlanner, PlannerConfig, DEFAULT_MODCOD_TABLE, S2_AND_S2X_MODCOD_TABLE, load_modcod_table, _graph, link_state, _slant_distance_km, _station_pointing, _axis_slew_seconds
+from constellation_sim.algorithm.planning import SlowFastLoopPlanner, PlannerConfig, DEFAULT_MODCOD_TABLE, S2_AND_S2X_MODCOD_TABLE, load_modcod_table, _graph, link_state, _slant_distance_km, _station_pointing, _axis_slew_seconds, _hop_statistics
 from constellation_sim.algorithm.rain_model import synthetic_rain_attenuation_db
 from constellation_sim.algorithm.rain_model import forecast_rain_attenuation_db
 from feeder_integration import create_calculation_pages, create_simulation_pages
@@ -418,6 +418,81 @@ class GatewayScopeTabs(QTabBar):
         return -1
 
 
+def _record_route_gap_diagnostic(path, snapshot):
+    """Analyze one peak-gap snapshot off the simulation worker thread."""
+    started=time.perf_counter()
+    try:
+        n=snapshot["node_count"];graph=[[] for _ in range(n)]
+        for a,b in snapshot["edges"]:
+            if 0<=a<n and 0<=b<n:graph[a].append(b);graph[b].append(a)
+        ids=[-1]*n;groups=[]
+        for start in range(n):
+            if ids[start]>=0:continue
+            component=len(groups);ids[start]=component;queue=deque([start]);nodes=[]
+            while queue:
+                node=queue.popleft();nodes.append(node)
+                for nxt in graph[node]:
+                    if ids[nxt]<0:ids[nxt]=component;queue.append(nxt)
+            groups.append(nodes)
+        demands=snapshot["demands"];capacities={};used={};delivered={};source_exits={}
+        for feeder,rate in snapshot["feeders"]:capacities[feeder]=capacities.get(feeder,0.)+rate
+        for source,feeder,amount in snapshot["routes"]:
+            used[feeder]=used.get(feeder,0.)+amount;delivered[source]=delivered.get(source,0.)+amount
+            source_exits.setdefault(source,set()).add(feeder)
+        components={}
+        for source,amount in demands.items():
+            row=components.setdefault(ids[source],{"demand_gbps":0.,"delivered_gbps":0.,"capacity_gbps":0.,"feeder_count":0})
+            row["demand_gbps"]+=amount;row["delivered_gbps"]+=delivered.get(source,0.)
+        for feeder,capacity in capacities.items():
+            row=components.setdefault(ids[feeder],{"demand_gbps":0.,"delivered_gbps":0.,"capacity_gbps":0.,"feeder_count":0})
+            row["capacity_gbps"]+=capacity;row["feeder_count"]+=1
+        deficits=sorted(((max(0.,amount-delivered.get(source,0.)),source) for source,amount in demands.items()),reverse=True)
+        details=[]
+        for gap,source in deficits[:5]:
+            if gap<=1e-6:continue
+            component=ids[source];feeders={feeder for feeder in capacities if ids[feeder]==component}
+            distance={source:0};queue=deque([source]);found=[]
+            while queue and feeders:
+                node=queue.popleft();hops=distance[node]
+                if node in feeders:
+                    spare=max(0.,capacities[node]-used.get(node,0.))
+                    found.append({"feeder":node,"hops":hops,"capacity_gbps":round(capacities[node],6),
+                        "spare_gbps":round(spare,6),"already_used":node in source_exits.get(source,set())})
+                    feeders.remove(node)
+                for nxt in graph[node]:
+                    if nxt not in distance:distance[nxt]=hops+1;queue.append(nxt)
+            found.sort(key=lambda row:(row["hops"],-row["spare_gbps"],row["feeder"]))
+            spare_rows=[row for row in found if row["spare_gbps"]>1e-6]
+            existing=source_exits.get(source,set());slots=max(0,snapshot["exit_limit"]-len(existing))
+            reusable=sum(row["spare_gbps"] for row in spare_rows if row["feeder"] in existing)
+            additional=sorted((row["spare_gbps"] for row in spare_rows if row["feeder"] not in existing),reverse=True)
+            usable=reusable+sum(additional[:slots])
+            classification=("no_reachable_feeder" if not found else "spare_feasible_with_exit_limit" if usable+1e-6>=gap
+                else "reachable_spare_insufficient_or_exit_limit")
+            lat,lon=snapshot["coordinates"][source]
+            def ground_distance(station):
+                lat1,lat2=math.radians(lat),math.radians(float(station[0]))
+                dlat=lat2-lat1;dlon=math.radians(float(station[1])-lon)
+                h=math.sin(dlat/2.)**2+math.cos(lat1)*math.cos(lat2)*math.sin(dlon/2.)**2
+                return 2.*6371.*math.asin(min(1.,math.sqrt(max(0.,h))))
+            nearest_station=min((ground_distance(station) for station in snapshot["stations"]),default=None)
+            details.append({"source":source,"satellite_latitude_deg":round(lat,4),"satellite_longitude_deg":round(lon,4),
+                "nearest_gateway_surface_km":round(nearest_station,1) if nearest_station is not None else None,
+                "demand_gbps":round(demands[source],6),
+                "delivered_gbps":round(delivered.get(source,0.),6),"gap_gbps":round(gap,6),
+                "priority_gbps":round(snapshot["priority"].get(source,0.),6),"component":component,
+                "component_summary":components.get(component,{}),"active_exit_count":len(existing),"free_exit_slots":slots,
+                "reachable_feeder_count":len(found),"shortest_topology_hops":found[0]["hops"] if found else None,
+                "shortest_spare_hops":spare_rows[0]["hops"] if spare_rows else None,
+                "available_spare_with_exit_limit_gbps":round(usable,6),"classification":classification,
+                "nearest_feeders":found[:8],"nearest_spare_feeders":spare_rows[:8]})
+        append_diagnostic(path,"route_gap_analysis",frame=snapshot["frame"],sim_time_s=snapshot["time"],
+            total_gap_gbps=round(snapshot["gap"],6),component_count=len(groups),
+            analyzed_source_count=len(details),sources=details,analysis_ms=round((time.perf_counter()-started)*1000,1))
+    except Exception as exc:
+        append_diagnostic(path,"route_gap_analysis_error",frame=snapshot["frame"],error=f"{type(exc).__name__}: {exc}")
+
+
 def _gateway_scope_row(combo):
     row=QWidget();layout=QHBoxLayout(row);layout.setContentsMargins(0,0,0,2)
     layout.addWidget(combo,1)
@@ -432,6 +507,10 @@ def _rain_scope_row(selector):
 
 def _rain_severity_text(value):
     return {"clear":"无明显雨衰","light":"轻度雨衰","moderate":"中度雨衰","heavy":"重度雨衰","轻雨":"轻度雨衰","中雨":"中度雨衰","重雨":"重度雨衰","随机":"随机雨场"}.get(str(value).lower(),str(value or "--"))
+
+
+def _station_rain_setting_text(value):
+    return {"轻雨":"轻雨（预设）","中雨":"中雨（预设）","重雨":"重雨（预设）","随机":"随机雨场（预设）"}.get(str(value),str(value or "--"))
 
 
 def _export_table_csv(parent,table,default_name):
@@ -498,7 +577,9 @@ def _station_metrics(data,gid):
     for delay,demand_value in planned_delays:
         cumulative+=demand_value
         if cumulative>=.95*planned_demand:planned_p95_delay=delay;break
-    planned_average_hops=sum(float(r.get("hops",0)) for r in plan_routes)/len(plan_routes) if plan_routes else 0.
+    carrying_planned=[r for r in plan_routes if float(r.get("demand_gbps",0))>1e-9]
+    carrying_actual=[r for r in actual_routes if float(r.get("demand_gbps",0))>1e-9]
+    planned_average_hops=sum(float(r.get("hops",0)) for r in carrying_planned)/len(carrying_planned) if carrying_planned else 0.
     planned_weighted_hops=sum(float(r.get("hops",0))*float(r.get("demand_gbps",0)) for r in plan_routes)/max(planned_demand,1e-12) if plan_routes else 0.
     return {"planned":planned,"actual":actual,"plan_routes":plan_routes,"actual_routes":actual_routes,
             "ideal":ideal,"capacity":capacity,"scheduled":scheduled,"demand":demand,
@@ -508,7 +589,7 @@ def _station_metrics(data,gid):
             "average_delay_ms":average_delay,"p95_delay_ms":p95_delay,"maximum_delay_ms":max((x[0] for x in delays),default=0.),
             "planned_average_delay_ms":planned_average_delay,"planned_p95_delay_ms":planned_p95_delay,"planned_maximum_delay_ms":max((x[0] for x in planned_delays),default=0.),
             "planned_average_hops":planned_average_hops,"planned_weighted_hops":planned_weighted_hops,
-            "average_hops":sum(float(r.get("hops",0)) for r in actual_routes)/len(actual_routes) if actual_routes else 0.,
+            "average_hops":sum(float(r.get("hops",0)) for r in carrying_actual)/len(carrying_actual) if carrying_actual else 0.,
             "weighted_hops":weighted/max(route_demand,1e-12) if actual_routes else 0.}
 
 
@@ -562,7 +643,8 @@ class PlanningResultsWidget(QWidget):
         self.rain_scope.currentChanged.connect(lambda _index:self._render_offline_catalog())
         self.summary=QLabel("慢环规划将在开始仿真后生成");self.summary.setObjectName("planningKpi");self.summary.setWordWrap(True)
         self.plans=QTableWidget(0,11);self.plans.setHorizontalHeaderLabels(["生效时段","雨衰工况","使用信关站","馈电链路","链路总容量 Gb/s","落地需求 Gb/s","规划可落地 Gb/s","规划满足率","平均时延 ms","P95时延 ms","校核结果"])
-        self.plan_links=QTableWidget(0,10);self.plan_links.setHorizontalHeaderLabels(["馈电链路编号","信关站","馈电卫星","当前仰角 °","规划雨衰 dB","Es/N0 dB","调制编码","容量 Gb/s","雨衰等级","卫星 TLE"])
+        self.plan_links=QTableWidget(0,10);self.plan_links.setHorizontalHeaderLabels(["馈电链路编号","信关站","馈电卫星","当前仰角 °","规划雨衰 dB","Es/N0 dB","调制编码","容量 Gb/s","站点雨况设定","卫星 TLE"])
+        self.plan_links.horizontalHeaderItem(8).setToolTip("站点配置的合成雨况，不代表该时刻的实际雨强或当前雨衰等级")
         self.plan_routes=QTableWidget(0,6);self.plan_routes.setHorizontalHeaderLabels(["业务卫星","规划馈电卫星","ISL跳数","路径距离 km","业务 Gb/s","传播时延 ms"])
         for table in (self.plans,self.plan_links,self.plan_routes):
             self._style_table(table)
@@ -678,7 +760,7 @@ class PlanningResultsWidget(QWidget):
             self.plan_links.setRowCount(0)
             for i,x in enumerate(metrics["planned"]):
                 gid=int(x.get("gateway",0));name=station_names[gid] if gid<len(station_names) else f"GW-{gid+1:02d}"
-                self._fill(self.plan_links,i,[f"GW-{gid+1:02d}/SAT-{int(x.get('satellite',0))+1:05d}",name,f"SAT-{int(x.get('satellite',0))+1:05d}",f"{x.get('elevation_deg',0):.2f}°",f"{x.get('rain_attenuation_db',0):.2f}",f"{x.get('snr_db',0):.2f}",x.get("modcod","--"),f"{x.get('rate_gbps',0):.3f}",_rain_severity_text(x.get("rain_severity","--")),"—"])
+                self._fill(self.plan_links,i,[f"GW-{gid+1:02d}/SAT-{int(x.get('satellite',0))+1:05d}",name,f"SAT-{int(x.get('satellite',0))+1:05d}",f"{x.get('elevation_deg',0):.2f}°",f"{x.get('rain_attenuation_db',0):.2f}",f"{x.get('snr_db',0):.2f}",x.get("modcod","--"),f"{x.get('rate_gbps',0):.3f}",_station_rain_setting_text(x.get("rain_severity","--")),"—"])
         self._render_deployment()
     def set_gateway_deployment(self,result):
         self.deployment_result=result or {};self._render_deployment()
@@ -732,7 +814,11 @@ class PlanningResultsWidget(QWidget):
                 capacity=float(plan.get("total_capacity_gbps",0));delivered=float(plan.get("reachable_demand_gbps",0))
                 ratio=100*float(plan.get("planned_delivery_ratio",0))
                 average_delay=float(plan.get("business_propagation_delay_ms",0));p95_delay=float(plan.get("p95_propagation_delay_ms",0))
-                result=("起点达99%（已筛全段可见）" if plan.get("delivery_target_satisfied") and plan.get("full_window_visibility_required") else ("达到99%目标" if plan.get("delivery_target_satisfied") else f"缺口 {float(plan.get('delivery_gap_gbps',0)):.3f} Gb/s"))
+                if "slot_min_delivery_ratio" in plan:
+                    minimum=100*float(plan["slot_min_delivery_ratio"])
+                    result=f"阶段最低 {minimum:.1f}% · t={float(plan.get('slot_worst_phase_start_s',0)):.0f}s"
+                else:
+                    result=("达到送达目标" if plan.get("delivery_target_satisfied") else f"未送达 {float(plan.get('delivery_gap_gbps',0)):.3f} Gb/s")
             else:
                 links=[link for link in plan.get("links",[]) if int(link.get("gateway",-1))==gateway_filter]
                 feeders={int(link.get("satellite",-1)) for link in links}
@@ -944,7 +1030,7 @@ class PlanningResultsWidget(QWidget):
             gateway=int(link.get("gateway",0));name=self.station_names[gateway] if gateway<len(self.station_names) else f"GW-{gateway+1:02d}"
             self._fill(self.plan_links,row,[f"GW-{gateway+1:02d}/SAT-{int(link.get('satellite',0))+1:05d}/P{int(link.get('feeder_port',1))}",name,f"SAT-{int(link.get('satellite',0))+1:05d}",f"{float(link.get('elevation_deg',0)):.2f}°",
                 f"{float(link.get('rain_attenuation_db',0)):.2f}",f"{float(link.get('snr_db',0)):.2f}",link.get("modcod","--"),
-                f"{float(link.get('rate_gbps',0)):.3f}",_rain_severity_text(link.get("rain_severity",plan.get("rain_grade","--"))),"查看 TLE" if link.get("tle") else "—"])
+                f"{float(link.get('rate_gbps',0)):.3f}",_station_rain_setting_text(link.get("rain_severity",plan.get("rain_grade","--"))),"查看 TLE" if link.get("tle") else "—"])
             self.plan_links.item(row,9).setData(Qt.ItemDataRole.UserRole,link.get("tle"))
             group=pairs.get(int(link.get("satellite",-1)))
             if group:
@@ -1134,14 +1220,26 @@ class PlanningResourceWidget(QWidget):
         route_ratio=float(active.get("route_available_ratio",0)) if gid is None else metrics["route_ratio"]
         demand=float((planning.get("decision_context") or {}).get("traffic_demand_gbps",0)) if gid is None else float(metrics["demand"])
         reason=_delivery_gap_reason(active,demand,delivered,route_ratio)
-        self.summary.setText(f"{scope} · t={data['time_s']:.2f}s　需求 {demand:.3f} Gb/s　送达 {delivered:.3f} Gb/s　未送达 {max(0,demand-delivered):.3f} Gb/s　送达率 {100*delivered/max(demand,1e-12):.1f}%\n调度结果：{planning.get('action','等待调度')}　主要原因：{reason}\n时延：加权平均 {metrics['average_delay_ms']:.3f} ms　P95 {metrics['p95_delay_ms']:.3f} ms　最大 {metrics['maximum_delay_ms']:.3f} ms　有效馈电链路 {len(metrics['actual'])}/{len(metrics['planned'])}")
+        hop_stats=(active if gid is None and "hop_route_counts" in active else _hop_statistics(metrics["actual_routes"]))
+        hop_line=(f"ISL跳数：业务加权平均 {metrics['weighted_hops']:.2f}　业务P95 {hop_stats['p95_business_hops']}　"
+                  f"最大 {hop_stats['maximum_business_hops']}　≥10跳业务 {100*(hop_stats['hop_traffic_share']['10-19']+hop_stats['hop_traffic_share']['20+']):.2f}%")
+        if gid is None:
+            context=planning.get("decision_context") or {}
+            if "p95_adjusted_route_count" in context:
+                hop_line+=f"　P95外本帧调整 {int(context['p95_adjusted_route_count'])} 条 / {float(context.get('p95_adjusted_gbps',0)):.3f} Gb/s"
+        self.summary.setText(f"{scope} · t={data['time_s']:.2f}s　需求 {demand:.3f} Gb/s　送达 {delivered:.3f} Gb/s　未送达 {max(0,demand-delivered):.3f} Gb/s　送达率 {100*delivered/max(demand,1e-12):.1f}%\n调度结果：{planning.get('action','等待调度')}　主要原因：{reason}\n时延：加权平均 {metrics['average_delay_ms']:.3f} ms　P95 {metrics['p95_delay_ms']:.3f} ms　最大 {metrics['maximum_delay_ms']:.3f} ms　有效馈电链路 {len(metrics['actual'])}/{len(metrics['planned'])}\n{hop_line}")
+        if gid is None:
+            shell_status=(planning.get("decision_context") or {}).get("shell_status",[])
+            if shell_status:
+                shell_lines=[f"{row['name']}：馈电星 {row['feeder_count']}，需求/送达 {row['demand_gbps']:.3f}/{row['delivered_gbps']:.3f} Gb/s（{100*row['delivered_gbps']/row['demand_gbps'] if row['demand_gbps']>0 else 100:.1f}%），容量 {row['capacity_gbps']:.3f} Gb/s，跳数 {row['weighted_hops']:.2f} / P95 {row['p95_hops']}" for row in shell_status]
+                self.summary.setText(self.summary.text()+"\n"+"\n".join(shell_lines))
         if gid is not None:
             self.summary.setText(
                 f"{scope} · t={data['time_s']:.2f}s　规划分配 {demand:.3f} Gb/s　实际承载 {delivered:.3f} Gb/s　"
                 f"可用馈电容量 {metrics['capacity']:.3f} Gb/s\n"
                 f"站点承担的业务可随实时路由变化，规划分配量不是该站的固定需求。\n"
                 f"路径时延：加权平均 {metrics['average_delay_ms']:.3f} ms　P95 {metrics['p95_delay_ms']:.3f} ms　"
-                f"有效馈电链路 {len(metrics['actual'])}/{len(metrics['planned'])}")
+                f"有效馈电链路 {len(metrics['actual'])}/{len(metrics['planned'])}\n{hop_line}")
         if rebuild_history:self.history.setRowCount(0)
         history=self.frame_history if rebuild_history else ([self.frame_history[-1]] if append_history and self.frame_history else [])
         for event,_names in history:
@@ -1511,13 +1609,13 @@ def compute_traffic_rows(traffic_model,traffic_cells,positions,min_elevation_deg
     satellite_rows=[[sid,load.assigned_weight,load.served_cell_count] for sid,load in result.satellites.items() if load.assigned_weight>0.0]
     return rows,satellite_rows,round((time.perf_counter()-started)*1000,1)
 
-def priority_traffic_by_satellite(traffic_rows,regions):
+def priority_traffic_by_satellite(traffic_rows,regions,include_hotspots=False):
     """Identify priority traffic by its ground-cell origin, not satellite position."""
-    if not regions:return {}
+    if not regions and not include_hotspots:return {}
     from constellation_sim.algorithm.planning import _surface_distance_km
     loads={}
     for row in traffic_rows:
-        if not any(_surface_distance_km(float(row[1]),float(row[2]),float(region['lat']),float(region['lon']))<=float(region['radius_km']) for region in regions):
+        if not (include_hotspots and bool(row[4])) and not any(_surface_distance_km(float(row[1]),float(row[2]),float(region['lat']),float(region['lon']))<=float(region['radius_km']) for region in regions):
             continue
         for satellite,amount in row[6]:
             satellite=int(satellite)
@@ -1593,7 +1691,7 @@ class SimulationWorker(QObject):
         super().__init__(); self.config = config; self._stop = threading.Event();self.completed_naturally=False
         self._final_frame_presented=threading.Event()
         self._control_lock = threading.Lock()
-        self._paused = True; self._speed = config.speed;self.result_store=result_store;self._latest_full_frame=None
+        self._paused = True; self._speed = config.speed;self.result_store=result_store;self._latest_full_frame=None;self._seek_target=None
         self._display_options={"planes":config.planes,"count":config.display_plane_count,"center":config.center_plane,"page":0,"bounds":None,"station_count":len(config.stations)}
         self._planning_strategy_request=(.10,.90)
         self._planning_selection_request=None
@@ -1618,7 +1716,7 @@ class SimulationWorker(QObject):
                 "方位角变化按最短圆周差计算；视线夹角由两单位视线向量点积计算。\n"
                 "机械轴最短转动时间采用静止起止的梯形/三角形速度曲线；两轴同时转动，取较慢轴并加捕获时间。\n"
                 "切星比较使用同一时隙边界时刻的旧星与新星指向。模型尚未校核电缆缠绕、限位、风载、跟踪误差或调制解调器重锁定。\n"
-                "设备示例：Calian 4m LEO 天线 12°/s 方位、3°/s 俯仰、3°/s² 加速度；实际应以所选设备规格为准。\n"
+                "设备示例：Calian 4m LEO 天线双轴最高 12°/s、加速度最高 6°/s²；实际应以所选设备规格为准。\n"
                 "参考：https://www.calian.com/space/space-antennas/4m-broadband-leo-earth-station-antenna/\n"
                 "参考：https://comtech.com/wp-content/uploads/2023/03/23_Constellation-Series_Type-0.5-XY-Ped-copy-002.pdf\n",
                 encoding="utf-8")
@@ -2000,6 +2098,10 @@ class SimulationWorker(QObject):
                 rain_field="forecast" if cfg.rain_source in ("imerg_csv","weather_forecast") else "synthetic_field",
                 capacity_reserve_ratio=cfg.planning_capacity_reserve_percent / 100.0,
                 priority_task_regions=tuple(cfg.priority_task_regions),
+                shell_ranges=tuple({"name":str(shell.get("name",f"L{index+1}")),
+                    "start":int(shell["satellite_offset"]),
+                    "end":int(shell["satellite_offset"])+int(shell["planes"])*int(shell["per_plane"])}
+                    for index,shell in enumerate(shell_runs)),
                 planning_exit_limit_per_source=8,
                 realtime_exit_limit_per_source=8,
             )) if cfg.planning_enabled else None
@@ -2293,10 +2395,13 @@ class SimulationWorker(QObject):
             self.progress.emit(100, f"准备完成：{len(satellites):,}颗卫星，{len(candidates):,}条ISL候选，{total_frames:,}个时间点；即将自动播放")
             observer = ephem.Observer(); observer.lat = "0"; observer.lon = "0"; observer.elevation = 0
             executor=ThreadPoolExecutor(max_workers=3,thread_name_prefix="frame-calc")
+            diagnostic_peak=None;diagnostic_bucket=None;diagnostic_future=None
             next_frame=0;next_due=time.perf_counter();first_frame_submitted=False;gc_was_enabled=gc.isenabled()
             while not self._stop.is_set():
                 with self._control_lock:
                     paused = self._paused
+                    requested_frame=self._seek_target
+                    self._seek_target=None
                     strategy_request=self._planning_strategy_request
                     self._planning_strategy_request=None
                     selection_request=self._planning_selection_request
@@ -2314,6 +2419,21 @@ class SimulationWorker(QObject):
                     offline_requested=self._offline_plan_requested
                     self._offline_plan_requested=False
                     offline_grade=self._offline_grade
+                if requested_frame is not None:
+                    if diagnostic_peak is not None:
+                        if diagnostic_future is None or diagnostic_future.done():
+                            diagnostic_future=executor.submit(_record_route_gap_diagnostic,diagnostic_path,diagnostic_peak)
+                        else:append_diagnostic(diagnostic_path,"route_gap_analysis_skipped",frame=diagnostic_peak["frame"],reason="seek_previous_analysis_running")
+                    diagnostic_peak=None;diagnostic_bucket=None
+                    self.completed_naturally=False
+                    next_frame=max(0,min(total_frames-1,int(requested_frame)))
+                    next_due=time.perf_counter();first_frame_submitted=False
+                    self._installed_offline_key=None
+                    self._pointing_audit_previous.clear()
+                    if planner is not None:
+                        planner.state=type(planner.state)()
+                    append_diagnostic(diagnostic_path,"simulation_seek",frame=next_frame,
+                                      sim_time_s=round(next_frame*cfg.step_s,6))
                 if strategy_request is not None and planner is not None:
                     planner.config.capacity_weight,planner.config.delay_weight=strategy_request
                     planner.state.plans=[];planner.state.execution_plan=None;planner.state.last_result=None
@@ -2361,8 +2481,9 @@ class SimulationWorker(QObject):
                         rain_model=[cfg.rain_enabled,cfg.rain_source],
                         geo_geometry=[cfg.geo_center_longitude_deg,cfg.geo_longitude_spacing_deg,cfg.geo_altitude_km])
                     if planner.config.selection_strategy=="window_margin":offline_spec.update(cache_version=44,algorithm_version=60,objective_formula="weighted_window_mean_capacity_delay_v4",selection_strategy="window_margin",window_sampling="six_points_mean_and_min_rate_v1")
-                    if planner.config.selection_strategy=="slot_tracking":offline_spec.update(cache_version=89,algorithm_version=105,selection_strategy="slot_tracking",slot_seconds=60,transition_route_seconds=5,max_slot_pointing_change_deg=planner.config.max_slot_pointing_change_deg,antenna_steering=[planner.config.antenna_steering_type,planner.config.antenna_az_slew_deg_s,planner.config.antenna_el_slew_deg_s,planner.config.antenna_acquisition_s,planner.config.electronic_switch_ms,planner.config.antenna_switch_window_s,planner.config.electronic_scan_from_zenith_deg,planner.config.antenna_az_accel_deg_s2,planner.config.antenna_el_accel_deg_s2],standby_rf_transfer_s=planner.config.standby_rf_transfer_s,antenna_matching="optimizer_first_handover_v7",regional_landing="bounded_end_to_end_delay_v2",modcod_standard="DVB-S2+S2X_normal_frames")
+                    if planner.config.selection_strategy=="slot_tracking":offline_spec.update(cache_version=103,algorithm_version=123,selection_strategy="slot_tracking",slot_seconds=60,transition_route_seconds=15,max_slot_pointing_change_deg=planner.config.max_slot_pointing_change_deg,antenna_steering=[planner.config.antenna_steering_type,planner.config.antenna_az_slew_deg_s,planner.config.antenna_el_slew_deg_s,planner.config.antenna_acquisition_s,planner.config.electronic_switch_ms,planner.config.antenna_switch_window_s,planner.config.electronic_scan_from_zenith_deg,planner.config.antenna_az_accel_deg_s2,planner.config.antenna_el_accel_deg_s2],standby_rf_transfer_s=planner.config.standby_rf_transfer_s,antenna_matching="optimizer_first_handover_v7",regional_landing="bounded_end_to_end_delay_v2",modcod_standard="DVB-S2+S2X_normal_frames")
                     offline_spec["feeder_link_mode"]=planner.config.feeder_link_mode
+                    offline_spec["priority_routing_version"]="hotspot_hops_shell_v2"
                     offline_spec_hash=hashlib.sha256(json.dumps(offline_spec,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8")).hexdigest()
                     planning_root=cache_root/"planning";planning_root.mkdir(parents=True,exist_ok=True)
                     offline_cache_path=planning_root/f"{offline_spec_hash[:24]}.json"
@@ -2442,27 +2563,37 @@ class SimulationWorker(QObject):
                                     for g,s,e in slot_gsls if (int(g),int(s)) in end_pairs]
                                 slot_grid,slot_traffic,_=read_traffic_cache_frame(traffic_source,slot_frame)
                                 slot_regions=priority_traffic_by_region(slot_grid,cfg.priority_task_regions,slot_positions,slot_traffic)
-                                slot_priority={}
-                                for region_loads in slot_regions.values():
-                                    for sid,amount in region_loads.items():slot_priority[sid]=slot_priority.get(sid,0.)+amount
+                                slot_priority=priority_traffic_by_satellite(slot_grid,cfg.priority_task_regions,include_hotspots=True)
                                 slot_traffic_by_satellite={int(row[0]):float(row[1]) for row in slot_traffic}
                                 slot_priority={sid:min(amount,slot_traffic_by_satellite.get(sid,amount)) for sid,amount in slot_priority.items()}
-                                slot_inputs.append((slot_time,slot_positions,slot_links,slot_gsls,slot_traffic,slot_priority,slot_regions,next_slot_visible_pairs))
+                                # Use the same four traffic samples as the phase plan
+                                # when selecting feeders, without changing actual demand.
+                                forecast_traffic={};forecast_priority={}
+                                for sample_offset in (0,15,30,45):
+                                    sample_frame=min(total_frames-1,max(0,round((slot_time+sample_offset)/cfg.step_s)))
+                                    sample_grid,sample_traffic,_=read_traffic_cache_frame(traffic_source,sample_frame)
+                                    sample_by_satellite={int(row[0]):max(0.,float(row[1])) for row in sample_traffic}
+                                    sample_priority=priority_traffic_by_satellite(sample_grid,cfg.priority_task_regions,include_hotspots=True)
+                                    for sid,amount in sample_by_satellite.items():forecast_traffic[sid]=forecast_traffic.get(sid,0.)+amount/4.
+                                    for sid,amount in sample_priority.items():
+                                        sid=int(sid);forecast_priority[sid]=forecast_priority.get(sid,0.)+min(float(amount),sample_by_satellite.get(sid,0.))/4.
+                                slot_inputs.append((slot_time,slot_positions,slot_links,slot_gsls,slot_traffic,slot_priority,slot_regions,next_slot_visible_pairs,forecast_traffic,forecast_priority))
                             for grade,scenario_percentile in grades:
                                 plan_started=time.perf_counter();slot_plans=[];previous_slot_plan=previous_slot_plan_by_grade.get(grade)
-                                for slot_time,slot_positions,slot_links,slot_gsls,slot_traffic,slot_priority,slot_regions,next_slot_visible_pairs in slot_inputs:
+                                for slot_time,slot_positions,slot_links,slot_gsls,slot_traffic,slot_priority,slot_regions,next_slot_visible_pairs,forecast_traffic,forecast_priority in slot_inputs:
                                     if self._stop.is_set():return
                                     # Check the actual one-second axis motion for
                                     # selected links.  Near zenith, a small LOS
                                     # change can demand a very large azimuth move.
-                                    excluded_tracking_pairs=set()
+                                    excluded_tracking_pairs=set();slot_generate_started=time.perf_counter()
                                     while True:
                                         feasible_gsls=[row for row in slot_gsls
                                             if (int(row[0]),int(row[1])) not in excluded_tracking_pairs]
                                         subplan=planner.generate(slot_time,slot_positions,slot_links,feasible_gsls,slot_traffic,
                                             rain_scenario_percentile=None,rain_grade=grade,commit=False,
                                             priority_traffic=slot_priority,priority_traffic_regions=slot_regions,
-                                            previous_plan=previous_slot_plan,next_slot_visible_pairs=next_slot_visible_pairs)
+                                            previous_plan=previous_slot_plan,next_slot_visible_pairs=next_slot_visible_pairs,
+                                            forecast_traffic=forecast_traffic,forecast_priority=forecast_priority)
                                         if planner.config.antenna_steering_type!="mechanical":break
                                         invalid=set()
                                         previous_antennas={(int(row["gateway"]),int(row["antenna_id"])):int(row["satellite"])
@@ -2492,6 +2623,9 @@ class SimulationWorker(QObject):
                                         invalid-=excluded_tracking_pairs
                                         if not invalid:break
                                         excluded_tracking_pairs.update(invalid)
+                                    slot_generate_ms=(time.perf_counter()-slot_generate_started)*1000
+                                    subplan["feeder_selection_traffic_sample_times_s"]=[float(slot_time+offset) for offset in (0,15,30,45)]
+                                    subplan["feeder_selection_traffic_model"]="four_sample_mean"
                                     subplan["tracking_axis_rejected_pairs"]=len(excluded_tracking_pairs)
                                     subplan.update(id=f"offline_{grade}_{slot_time}",generation=len(catalog)+1,offline=True,
                                         valid_from_s=float(slot_time),valid_until_s=float(slot_time+60),rain_field=planner.config.rain_field,
@@ -2522,7 +2656,31 @@ class SimulationWorker(QObject):
                                                 if elevation+1e-9<cfg.min_elevation_deg or (cfg.max_gsl_km>0 and distance>cfg.max_gsl_km*1000):
                                                     visibility_deadlines[key]=float(second)
                                         subplan["old_feeder_visibility_deadline_s"]=visibility_deadlines
-                                    planner.prepare_transition_routes(subplan,previous_slot_plan,slot_positions,slot_links,slot_regions)
+                                    def phase_topology(sample_time):
+                                        frame=min(total_frames-1,max(0,round(sample_time/cfg.step_s)))
+                                        sample=np.asarray(orbit_cache[frame]);xyz=sample[:,3:6]
+                                        sample_positions=[[int(sid),int(satellite_planes[sid]),float(sample[sid,0]),float(sample[sid,1]),float(sample[sid,2])] for sid in range(count)]
+                                        pa=xyz[a_idx];delta=xyz[b_idx]-pa
+                                        dsq=np.einsum("ij,ij->i",delta,delta)
+                                        valid=np.ones(len(edge_array),dtype=bool)
+                                        if cfg.max_isl_km>0:valid&=dsq<=(cfg.max_isl_km*1000)**2
+                                        lat=sample[:,0]
+                                        valid&=(kinds==0)|((np.abs(lat[a_idx])<=cfg.latitude_limit_deg)&(np.abs(lat[b_idx])<=cfg.latitude_limit_deg))
+                                        nearest=np.clip(-np.einsum("ij,ij->i",pa,delta)/np.maximum(dsq,1.),0.,1.)
+                                        closest=pa+nearest[:,None]*delta
+                                        valid&=np.einsum("ij,ij->i",closest,closest)>EARTH_RADIUS_M**2
+                                        visible,_=compute_gsl_rows(xyz,cfg.stations,cfg.min_elevation_deg,cfg.max_gsl_km)
+                                        sample_grid,sample_traffic,_=read_traffic_cache_frame(traffic_source,frame)
+                                        sample_demands={int(row[0]):float(row[1])*planner.config.traffic_landing_ratio
+                                            for row in sample_traffic if float(row[1])>0.}
+                                        priority_raw=priority_traffic_by_satellite(sample_grid,cfg.priority_task_regions,include_hotspots=True)
+                                        sample_priority={int(sid):min(sample_demands.get(int(sid),0.),float(amount)*planner.config.traffic_landing_ratio)
+                                            for sid,amount in priority_raw.items() if int(sid) in sample_demands and float(amount)>0.}
+                                        sample_regions=priority_traffic_by_region(sample_grid,cfg.priority_task_regions,sample_positions,sample_traffic)
+                                        return (sample_positions,edge_array[valid].tolist(),
+                                            {(int(g),int(s)):float(e) for g,s,e in visible},sample_demands,sample_priority,sample_regions)
+                                    planner.prepare_transition_routes(subplan,previous_slot_plan,slot_positions,slot_links,slot_regions,phase_topology)
+                                    append_diagnostic(diagnostic_path,"offline_slot_timing",slot_time_s=slot_time,grade=grade,generate_ms=round(slot_generate_ms,3),transition_ms=subplan.get("transition_preparation_ms",0.),transition_phase_cache_hits=subplan.get("transition_phase_cache_hits",0))
                                     # Store one-second target pointing for the selected
                                     # antenna only. Include the planned physical slew
                                     # from the old satellite to the new one.
@@ -2591,6 +2749,11 @@ class SimulationWorker(QObject):
                                     total_capacity_gbps=round(sum(p["total_capacity_gbps"] for p in slot_plans)/5,6),
                                     slot_capacity_gbps=[p["total_capacity_gbps"] for p in slot_plans],
                                     rain_model_label=("IMERG 历史半小时降水 · 逐链路仰角" if cfg.rain_source=="imerg_csv" else "天气预报 · 逐链路仰角") if cfg.rain_source in ("imerg_csv","weather_forecast") else "多站点统计合成雨衰 · 逐链路仰角")
+                                plan["slot_min_delivery_ratio"]=min(float(p.get("slot_min_delivery_ratio",1.)) for p in slot_plans)
+                                plan["slot_max_delivery_gap_gbps"]=max(float(p.get("slot_max_delivery_gap_gbps",0.)) for p in slot_plans)
+                                plan["slot_delivery_target_satisfied"]=all(p.get("slot_delivery_target_satisfied",False) for p in slot_plans)
+                                worst_slot=min(slot_plans,key=lambda p:float(p.get("slot_min_delivery_ratio",1.)))
+                                plan["slot_worst_phase_start_s"]=worst_slot.get("slot_worst_phase_start_s",plan_time)
                                 catalog.append(plan)
                                 self.progress.emit(round(100*len(catalog)/expected_plans),f"逐时隙规划：已完成 {len(catalog)}/{expected_plans}，{plan_time//60:02d}:00 {_rain_severity_text(grade)}")
                             continue
@@ -2623,7 +2786,7 @@ class SimulationWorker(QObject):
                                 source_rows=plan_traffic;grid_rows=_traffic
                             else:
                                 grid_rows,source_rows,_sample_elapsed=read_traffic_cache_frame(traffic_source,sample_index)
-                            for sid,amount in priority_traffic_by_satellite(grid_rows,cfg.priority_task_regions).items():
+                            for sid,amount in priority_traffic_by_satellite(grid_rows,cfg.priority_task_regions,include_hotspots=True).items():
                                 priority_sum[sid]=priority_sum.get(sid,0.)+amount
                             sample_totals.append(sum(float(row[1]) for row in source_rows))
                             for row in source_rows:
@@ -2771,10 +2934,7 @@ class SimulationWorker(QObject):
                 if traffic_future is not None:traffic_rows,satellite_traffic,timings["traffic_ms"]=traffic_future.result()
                 stage_start=time.perf_counter()
                 priority_regions=priority_traffic_by_region(traffic_rows,cfg.priority_task_regions,positions,satellite_traffic) if planner else {}
-                priority_traffic={}
-                for region_loads in priority_regions.values():
-                    for sid,amount in region_loads.items():
-                        priority_traffic[sid]=priority_traffic.get(sid,0.)+amount
+                priority_traffic=priority_traffic_by_satellite(traffic_rows,cfg.priority_task_regions,include_hotspots=True) if planner else {}
                 traffic_by_satellite={int(row[0]):float(row[1]) for row in satellite_traffic}
                 priority_traffic={sid:min(amount,traffic_by_satellite.get(sid,amount)) for sid,amount in priority_traffic.items()}
                 timings["priority_ms"]=round((time.perf_counter()-stage_start)*1000,1)
@@ -2807,10 +2967,28 @@ class SimulationWorker(QObject):
                       "initial_evaluation_ms":context.get("initial_evaluation_ms",0),
                       "final_evaluation_ms":context.get("final_evaluation_ms",0),
                       "route_search_ms":context.get("route_search_ms",0),
+                      "shared_search_ms":context.get("shared_search_ms",0),
+                      "shared_search_source_count":context.get("shared_search_source_count",0),
+                      "shared_search_fallback_count":context.get("shared_search_fallback_count",0),
+                      "shared_search_complete":context.get("shared_search_complete",False),
+                      "shared_search_expired":context.get("shared_search_expired",False),
+                      "shared_search_pruned":context.get("shared_search_pruned",False),
+                      "shared_search_processed_labels":context.get("shared_search_processed_labels",0),
+                      "shared_search_pending_labels":context.get("shared_search_pending_labels",0),
+                      "shared_search_feeder_count":context.get("shared_search_feeder_count",0),
+                      "shared_search_max_labels":context.get("shared_search_max_labels",0),
+                      "long_review_improved":context.get("long_review_improved",0),
+                      "long_review_hop_reduction":context.get("long_review_hop_reduction",0),
+                      "long_review_exact_source_count":context.get("long_review_exact_source_count",0),
+                      "long_review_exact_expired":context.get("long_review_exact_expired",False),
                       "graph_build_ms":context.get("graph_build_ms",0),
                       "local_route_search_ms":context.get("local_route_search_ms",0),
                       "repair_source_count":context.get("repair_source_count",0),
                       "route_rebuild_ms":context.get("route_rebuild_ms",0),
+                      "p95_review_threshold_hops":context.get("p95_review_threshold_hops"),
+                      "p95_adjusted_route_count":context.get("p95_adjusted_route_count",0),
+                      "p95_adjusted_gbps":context.get("p95_adjusted_gbps",0),
+                      "p95_search_ms":context.get("p95_search_ms",0),
                       "scheduling_event":bool(planning.get("scheduling_event")),"action":planning.get("action",""),
                       "capacity_weight":context.get("capacity_weight"),"delay_weight":context.get("delay_weight"),
                       "delay_reference_ms":context.get("delay_reference_ms"),"demand_gbps":round(demand,6),
@@ -2838,7 +3016,41 @@ class SimulationWorker(QObject):
                       "p95_delay_ms":active.get("p95_propagation_delay_ms",0),
                       "constraint_source":context.get("constraint_source",""),
                       "objective":active_plan.get("objective_diagnostics",{}) if planning.get("planning_event") else {}}
+                    hop_data=_hop_statistics(active.get("routes",[]))
+                    diagnostic.update(actual_p95_hops=hop_data.get("p95_business_hops"),
+                        actual_max_hops=hop_data.get("maximum_business_hops"),
+                        actual_hop_route_counts=hop_data.get("hop_route_counts"),
+                        actual_hop_traffic_share=hop_data.get("hop_traffic_share"),
+                        priority_route_exchange_count=context.get("priority_route_exchange_count",0),
+                        sampled_plan_start_s=context.get("sampled_plan_start_s"),
+                        sampled_plan_routes=context.get("sampled_plan_routes",0),
+                        sampled_plan_used_routes=context.get("sampled_plan_used_routes",0),
+                        sampled_plan_used_gbps=context.get("sampled_plan_used_gbps",0),
+                        phase_shortcut_count=context.get("phase_shortcut_count",0),
+                        phase_shortcut_exchange_count=context.get("phase_shortcut_exchange_count",0),
+                        realtime_route_search_coverage=context.get("realtime_route_search_coverage"))
                     append_diagnostic(diagnostic_path,"planning_diagnostic",frame=frame_index,sim_time_s=sim_time,**diagnostic)
+                    # Keep one compact in-memory topology snapshot for the worst
+                    # routing gap in each 60-second interval; analyze off-thread.
+                    bucket=int(sim_time//60);gap=max(0.,demand-delivered)
+                    if diagnostic_bucket is not None and bucket!=diagnostic_bucket:
+                        if diagnostic_peak is not None:
+                            if diagnostic_future is None or diagnostic_future.done():
+                                diagnostic_future=executor.submit(_record_route_gap_diagnostic,diagnostic_path,diagnostic_peak)
+                            else:
+                                append_diagnostic(diagnostic_path,"route_gap_analysis_skipped",frame=diagnostic_peak["frame"],reason="previous_analysis_running")
+                        diagnostic_peak=None
+                    diagnostic_bucket=bucket
+                    if gap>0.01 and (diagnostic_peak is None or gap>diagnostic_peak["gap"]):
+                        diagnostic_peak={"frame":frame_index,"time":sim_time,"gap":gap,"node_count":len(positions),
+                            "edges":[(int(row[0]),int(row[1])) for row in links],
+                            "coordinates":[(float(row[2]),float(row[3])) for row in positions],
+                            "stations":[(float(station["lat"]),float(station["lon"])) for station in cfg.stations],
+                            "demands":{int(row[0]):max(0.,float(row[1])*planner.config.traffic_landing_ratio) for row in satellite_traffic},
+                            "priority":{int(source):float(amount)*planner.config.traffic_landing_ratio for source,amount in priority_traffic.items()},
+                            "feeders":[(int(row["satellite"]),max(0.,float(row.get("rate_gbps",0.)))) for row in active.get("active_links",[])],
+                            "routes":[(int(row["source"]),int(row["feeder"]),float(row.get("demand_gbps",0.))) for row in active.get("routes",[])],
+                            "exit_limit":int(planner.config.realtime_exit_limit_per_source)}
                 compute_ms = (time.perf_counter() - wall_start) * 1000
                 station_counts=[0]*len(cfg.stations);elevations=[]
                 for gid,_sid,elevation in gsls:
@@ -2857,9 +3069,11 @@ class SimulationWorker(QObject):
                     "timings_ms":timings,
                     "compute_ms": round(compute_ms, 1)}
                 with self._control_lock:self._latest_full_frame=frame_payload
-                with self._control_lock:display_options=dict(self._display_options)
+                with self._control_lock:
+                    display_options=dict(self._display_options)
+                    seek_target=self._seek_target
                 display_filter_ms=0.
-                if display_options.get("map_visible",True):
+                if display_options.get("map_visible",True) and not (seek_target is not None and frame_index<seek_target):
                     display_started=time.perf_counter();display_frame=MainWindow._filter_frame(frame_payload,display_options);display_filter_ms=(time.perf_counter()-display_started)*1000
                     display_frame["_display_filtered"]=True;display_frame["_emitted_perf"]=time.perf_counter();display_frame["_render_filter_ms"]=round(display_filter_ms,1)
                 else:
@@ -2896,8 +3110,9 @@ class SimulationWorker(QObject):
                 # stage rise from ~16 ms to >1 s. Refresh result pages every
                 # five simulated seconds, and always on a planning event/final
                 # frame. The independently filtered map stream remains live.
-                result_view_due=(frame_index%max(1,int(round(5/max(cfg.step_s,1e-9))))==0 or
-                                 frame_index==total_frames-1 or bool((planning or {}).get("planning_event")))
+                result_view_due=(not (seek_target is not None and frame_index<seek_target) and
+                                 (frame_index%max(1,int(round(5/max(cfg.step_s,1e-9))))==0 or
+                                 frame_index==total_frames-1 or bool((planning or {}).get("planning_event"))))
                 if result_view_due:
                     # Result widgets read planning and frame identity only. Do not
                     # marshal the 20k satellite/map arrays into the GUI queue.
@@ -2918,12 +3133,16 @@ class SimulationWorker(QObject):
                 next_frame = frame_index + 1
                 if next_frame >= total_frames:
                     self.completed_naturally=True
-                    break
+                    next_frame=total_frames-1
+                    with self._control_lock:self._paused=True
+                    self.paused_changed.emit(True)
+                    continue
                 # Keep simulation time tied to one monotonic deadline.  Recomputing
                 # and then undoing the deadline on every 30 ms wakeup introduced
                 # small cadence errors that became visible on the timeline.
                 with self._control_lock:
                     speed=max(0.01,self._speed)
+                    seek_target=self._seek_target
                 interval=cfg.step_s/speed
                 if not first_frame_submitted:
                     # Frame 0 performs the initial global plan. Starting its
@@ -2940,7 +3159,7 @@ class SimulationWorker(QObject):
                     deadline_lag_ms=round((schedule_now-next_due)*1000,1),paused=self._paused)
                 while not self._stop.is_set():
                     with self._control_lock:
-                        if self._paused: break
+                        if self._paused or self._seek_target is not None: break
                     now=time.perf_counter();remaining=next_due-now
                     if remaining < -interval:
                         next_due=now;remaining=0
@@ -2965,6 +3184,12 @@ class SimulationWorker(QObject):
             # Refcounts release acyclic frame data. A full cyclic collection
             # here holds the GIL just as Qt receives the final map frame.
             # Leave cycle collection to the normal interpreter scheduler.
+            if "diagnostic_peak" in locals() and diagnostic_peak is not None and "executor" in locals():
+                if diagnostic_future is None or diagnostic_future.done():
+                    diagnostic_future=executor.submit(_record_route_gap_diagnostic,diagnostic_path,diagnostic_peak)
+                    try:diagnostic_future.result(timeout=10.)
+                    except Exception:pass
+                else:append_diagnostic(diagnostic_path,"route_gap_analysis_skipped",frame=diagnostic_peak["frame"],reason="previous_analysis_running")
             executor_cleanup_started_at=time.perf_counter()
             if "executor" in locals():executor.shutdown(wait=True,cancel_futures=True)
             executor_cleanup_ms=(time.perf_counter()-executor_cleanup_started_at)*1000
@@ -2986,6 +3211,8 @@ class SimulationWorker(QObject):
         with self._control_lock: self._paused = paused
     def set_speed(self, speed):
         with self._control_lock: self._speed = speed
+    def set_seek_target(self, index):
+        with self._control_lock:self._seek_target=index
 
 
 class MainWindow(QMainWindow):
@@ -2997,16 +3224,16 @@ class MainWindow(QMainWindow):
         self.resize(min(1500,max(1,area.width()-32)), min(900,max(1,area.height()-80)))
         icon_path=Path(__file__).with_name("assets")/"satellite.svg"
         if icon_path.exists(): self.setWindowIcon(QIcon(str(icon_path)))
-        self.thread = self.worker = None; self.web_ready = False; self.pending_frame = None; self.live_render_queue = deque(maxlen=1); self.transfer_queue = [];self.transfer_in_flight=False;self._thread_cleanup_pending=False
+        self.thread = self.worker = None; self.web_ready = False; self.pending_frame = None; self.live_render_queue = deque(maxlen=1); self.transfer_queue = [];self.transfer_in_flight=False;self._thread_cleanup_pending=False;self.transfer_frame_index=-1
         self.last_transfer_page = None; self.last_sent_isls = {}
 
         self._frame_progress_queue=[];self._frame_progress_last_at=0.0;self._frame_progress_timer_pending=False
         self.latest_full_frame = None; self.current_full_frame = None; self.scenario_planes = None
         self.frame_cache = OrderedDict(); self.frame_cache_limit = 120; self.follow_live = True; self.is_paused = False
         self.summary_history = {}; self.active_config = None; self.prepared_metadata = None
-        self.result_store=None; self.result_store_path=None; self.requested_result_path=None; self.loaded_result=False; self.loaded_frame_indices=[]; self.result_frame_position=0; self.result_playing=False
+        self.result_store=None; self.result_store_path=None; self.requested_result_path=None; self.loaded_result=False; self.loaded_frame_indices=[]; self.result_frame_position=0; self.result_playing=False;self.replay_render_pending_index=None;self.seek_wait_index=None
         self.user_stopping = False; self.prepared_ready = False; self.regenerate_pending=False;self._one_click_running=False;self._run_all_after_stop=False;self._closing=False;self._close_store_thread=None
-        self.map_view_bounds=None;self.input_view_mode="topology";self.last_display_at=0.0;self.timeline_dragging=False;self.seeking_index=None;self.timeline_resume_after_drag=False
+        self.map_view_bounds=None;self.input_view_mode="topology";self.last_display_at=0.0;self.timeline_dragging=False;self.seeking_index=None;self.timeline_resume_after_drag=False;self._discard_transfer_on_callback=False
         self.render_filter_executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix="render-filter");self.render_filter_future=None;self.render_filter_generation=0
         self.filtered_frame_ready.connect(self._filtered_frame_ready)
         self.run_started_at=None;self.run_elapsed_s=0.0;self.preparation_started_at=None;self.offline_planning_started_at=None;self.elapsed_phase="idle";self._simulation_clock_pending=False; self._auto_left_collapsed=False; self._auto_right_collapsed=False; self._panel_animations=[]; self._last_cpu_time=time.process_time(); self._last_cpu_wall=time.perf_counter()
@@ -3305,15 +3532,26 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self,"打开结果包失败",f"{type(exc).__name__}: {exc}")
 
     def _load_result_frame(self,index):
-        if not self.loaded_result or not self.result_store:return
-        actual,frame=self.result_store.nearest_frame(index)
-        if frame is None:self.status.setText("结果包中没有可读取的动态帧"); return
-        self._queue_frame(frame); self.timeline.setValue(actual)
+        if not self.loaded_result or not self.result_store:return False
+        if self.worker is not None:
+            actual=index;frame=self.result_store.read_frame(index)
+            if frame is None:
+                latest=self.worker.latest_full_frame()
+                if latest is not None and int(latest.get("index",-1))==index:frame=latest
+        else:actual,frame=self.result_store.nearest_frame(index)
+        if frame is None:self.status.setText("正在等待目标帧写入结果记录"); return False
+        self.replay_render_pending_index=actual
+        if self.worker is not None:self._show_full_frame(frame)
+        else:self._queue_frame(frame)
+        if hasattr(self,"planning_tabs") and self.planning_tabs.currentIndex() in (1,2,3):
+            self.replay_render_pending_index=None
+            self.timeline.setValue(actual)
         try:self.result_frame_position=self.loaded_frame_indices.index(actual)
         except ValueError:self.result_frame_position=0
         self.state_badge.setText("● 回放中" if self.result_playing else "● 已暂停")
         suffix="" if actual==index else f"（请求帧{index}未保存，已定位到最近的第{actual}帧）"
         self.status.setText(f"已读取 t={frame['time_s']:g} s {suffix}")
+        return True
 
     def _result_interval_ms(self):
         step=self.active_config.step_s if self.active_config else 1.0; speed=float(self.speed.currentText().replace("×","")); return max(30,round(step*1000/speed))
@@ -3325,14 +3563,29 @@ class MainWindow(QMainWindow):
             self.result_play_timer.start(self._result_interval_ms()); self.start_btn.setText("暂停结果"); self.state_badge.setText("● 回放中"); self.status.setText("正在回放已保存的仿真结果")
         else:
             self.result_play_timer.stop(); self.start_btn.setText("播放结果"); self.state_badge.setText("● 已暂停"); self.status.setText("结果回放已暂停，可拖动时间轴")
+            if self.web_ready:self.web.page().runJavaScript("pauseSatelliteMotion()")
+        self._sync_run_controls()
 
     def _advance_result_playback(self):
         if not self.loaded_result or not self.loaded_frame_indices:return
-        self.result_frame_position=(self.result_frame_position+1)%len(self.loaded_frame_indices); self._load_result_frame(self.loaded_frame_indices[self.result_frame_position])
+        if self.replay_render_pending_index is not None:return
+        if self.worker is not None and self.result_frame_position>=len(self.loaded_frame_indices)-1:
+            self.result_play_timer.stop();self.result_playing=False;self.loaded_result=False;self.loaded_frame_indices=[]
+            self.follow_live=True;self.is_paused=False;self.worker.set_paused(False)
+            self.start_btn.setText("仿真运行中");self.state_badge.setText("● 运行中")
+            self.status.setText("历史回放已追上实时仿真，继续计算与播放")
+            self._sync_run_controls();return
+        next_position=(self.result_frame_position+1)%len(self.loaded_frame_indices)
+        self._load_result_frame(self.loaded_frame_indices[next_position])
 
     def _pause_simulation(self):
-        if self.loaded_result and self.result_playing:self._toggle_result_playback(); return
-        if self.worker is not None and not self.is_paused:self._toggle_pause()
+        if self.loaded_result:
+            self._toggle_result_playback();return
+        if self.worker is None:return
+        if self.is_paused:
+            self._primary_action();return
+        self._toggle_pause()
+        if self.seek_wait_index is not None:self.worker.set_seek_target(None);self.seek_wait_index=None
 
     def _reset_layout(self):
         self._set_project_drawer(False); self._set_property_drawer(False)
@@ -3566,9 +3819,9 @@ class MainWindow(QMainWindow):
         pf.addRow("额外视线夹角上限",self.max_slot_pointing_change)
         self.antenna_steering_type=QComboBox();self.antenna_steering_type.addItem("机械双轴转动","mechanical");self.antenna_steering_type.addItem("电子波束切换","electronic")
         self.antenna_az_speed=self._spin(.1,90,12,1," °/s")
-        self.antenna_el_speed=self._spin(.1,90,3,1," °/s")
-        self.antenna_az_accel=self._spin(.1,90,3,1," °/s²")
-        self.antenna_el_accel=self._spin(.1,90,3,1," °/s²")
+        self.antenna_el_speed=self._spin(.1,90,12,1," °/s")
+        self.antenna_az_accel=self._spin(.1,90,6,1," °/s²")
+        self.antenna_el_accel=self._spin(.1,90,6,1," °/s²")
         self.antenna_acquisition=self._spin(0,30,1,1," s")
         self.antenna_electronic_latency=self._spin(.1,10000,20,1," ms")
         self.antenna_electronic_scan=self._spin(1,90,60,1," °")
@@ -4358,7 +4611,8 @@ class MainWindow(QMainWindow):
         if not hasattr(self,"run_all_btn"):return
         if self.loaded_result:
             self.run_all_btn.setEnabled(False);self.prepare_btn.setEnabled(False);self.offline_plan_btn.setEnabled(False)
-            self.pause_btn.setEnabled(self.result_playing);self.stop_btn.setEnabled(True)
+            self.pause_btn.setText("暂停" if self.result_playing else "继续")
+            self.pause_btn.setEnabled(bool(self.loaded_frame_indices));self.stop_btn.setEnabled(True)
             return
         active=self.worker is not None
         ready=active and self.prepared_ready and self.is_paused
@@ -4371,7 +4625,9 @@ class MainWindow(QMainWindow):
         self.prepare_btn.setEnabled(not self._one_click_running and not busy and (idle or initial))
         self.offline_plan_btn.setEnabled(not self._one_click_running and not busy and ready)
         self.start_btn.setEnabled(not busy and ready and self.offline_rain_grade.currentData() is not None)
-        self.pause_btn.setEnabled(not busy and active and self.prepared_ready and not self.is_paused)
+        self.pause_btn.setText("继续" if self.is_paused else "暂停")
+        self.pause_btn.setEnabled(not busy and active and self.prepared_ready and
+                                  (not self.is_paused or self.current_full_frame is not None))
         self.stop_btn.setEnabled(active and not self.user_stopping)
 
     def _refresh_antenna_switch_controls(self):
@@ -4448,7 +4704,7 @@ class MainWindow(QMainWindow):
             self.start_btn.setEnabled(False);self.state_badge.setText("● 离线规划失败");self.status.setText("离线规划未生成任何方案，请检查规划日志后重试")
             QMessageBox.critical(self,"离线规划失败","没有生成可执行的离线方案，仿真无法启动。")
             return
-        infeasible=[row for row in catalog if not row.get("delivery_target_satisfied",False)]
+        infeasible=[row for row in catalog if not row.get("slot_delivery_target_satisfied",row.get("delivery_target_satisfied",False))]
         # An infeasible plan is still a valid simulation input: running it is
         # how users inspect the shortfall and scheduling behaviour.  Only an
         # empty catalog blocks simulation.
@@ -4497,11 +4753,13 @@ class MainWindow(QMainWindow):
         diagnostics_dir=Path(scenario_dir)/"diagnostics"/datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         diagnostics_dir.mkdir(parents=True,exist_ok=True)
         cfg.result_directory=str(diagnostics_dir)
-        self.result_store=None;self.result_store_path=None;self.requested_result_path=None;self.loaded_result=False
+        # Live runs keep current frames in memory; seeks recompute.
+        self.result_store_path=None;self.result_store=None
+        self.requested_result_path=None;self.loaded_result=False;self.seek_wait_index=None
         self.active_config=cfg; self.prepared_ready=False; self.prepared_metadata=None; self.summary_history.clear(); self.planning_results.clear();self.planning_resources.clear();self.planning_evaluation.clear();self._populate_planning_choices([]); self._refresh_parameter_actions(); self.preparation_started_at=time.perf_counter();self.run_started_at=None;self.run_elapsed_s=0.0;self.elapsed_phase="preparation";self.elapsed_label.setText("准备耗时 00:00:00");self.cache_status_label.setText("缓存检查中");self.cache_status_label.setToolTip("正在检查各模型缓存");self.cache_status_label.setStyleSheet("QLabel{color:#ff6675;background:#35131b;border:1px solid #ff3b4f;border-radius:3px;padding:3px 8px;font-weight:700}"); self.state_badge.setText("● 准备中"); self.alert_label.setText("告警 0"); self._set_scenario_editable(False);self.busy_overlay.start("正在检查并生成场景基础数据…")
         self._set_property_drawer(False)
         self.user_stopping = False; self.prepared_ready = False
-        self.latest_full_frame = None; self.current_full_frame = None; self.scenario_planes = None; self.pending_frame = None; self.live_render_queue.clear()
+        self.latest_full_frame = None; self.current_full_frame = None; self.scenario_planes = None; self.pending_frame = None; self.live_render_queue.clear();self.transfer_frame_index=-1
         self.last_transfer_page = None; self.last_sent_isls = {}
 
         self._frame_progress_queue.clear();self._frame_progress_last_at=0.0;self._frame_progress_timer_pending=False
@@ -4599,6 +4857,9 @@ class MainWindow(QMainWindow):
         if emitted_perf is not None and self.active_config:
             append_diagnostic(str(Path(self.active_config.result_directory)/"time_variation.jsonl") if self.active_config.result_directory else "","frame_received",frame=data["index"],qt_queue_ms=round((time.perf_counter()-emitted_perf)*1000,1),pending_render_replaced=self.pending_frame is not None,transfer_in_flight=self.transfer_in_flight)
         if data.get("_display_hidden"):
+            if self.seek_wait_index is not None and int(data.get("index",-1))==self.seek_wait_index:
+                self.seek_wait_index=None;self.follow_live=True
+                self.timeline.setValue(int(data["index"]))
             if (self.worker is not None and
                     int(data.get("index",-1))==int(data.get("total",0))-1):
                 self.worker._final_frame_presented.set()
@@ -4614,6 +4875,13 @@ class MainWindow(QMainWindow):
         if self.seeking_index is not None:
             if data["index"]!=self.seeking_index:return
             self.seeking_index=None;self.follow_live=True;self._show_full_frame(data);return
+        if self.seek_wait_index is not None:
+            if int(data.get("index",-1))==self.seek_wait_index:
+                self.seek_wait_index=None;self.follow_live=True
+                self._show_full_frame(data);self.timeline.setValue(int(data["index"]))
+                self.state_badge.setText("● 运行中")
+                self.status.setText(f"已到达目标 t={data['time_s']:g} s，继续实时播放")
+            return
         if not self.follow_live:
             if (self.worker is not None and
                     int(data.get("index",-1))==int(data.get("total",0))-1):
@@ -4644,9 +4912,9 @@ class MainWindow(QMainWindow):
             # avoid sending its large arrays through the Qt result signal.
             with self.worker._control_lock:
                 full=self.worker._latest_full_frame
-            if full is not None and full.get("index")==data.get("index"):
+            if self.follow_live and full is not None and full.get("index")==data.get("index"):
                 self.current_full_frame=full
-        elif not data.get("_result_only"):
+        elif self.follow_live and not data.get("_result_only"):
             self.current_full_frame=data
         station_names=[x["name"] for x in self.active_config.stations]
         for selector in (self.planning_results.gateway_scope,self.planning_resources.gateway_scope,self.planning_evaluation.gateway_scope):
@@ -4670,6 +4938,7 @@ class MainWindow(QMainWindow):
     def _show_full_frame(self, data):
         display_filtered=bool(data.get("_display_filtered",False))
         if display_filtered:
+            if data.get("orbit_preview"):self.current_full_frame=data
             data.pop("_display_filtered",None);filter_ms=data.pop("_render_filter_ms",0)
             append_diagnostic(str(Path(self.active_config.result_directory)/"time_variation.jsonl") if self.active_config and self.active_config.result_directory else "","frame_filtered",frame=data.get("index",-1),page=self._filter_options()["page"],filter_ms=filter_ms,filter_queue_ms=0,rows={name:len(data.get(name,[])) for name in ("satellites","isls","seams","gsls","traffic","satellite_traffic")})
             if self.worker is not None and not self.is_paused and self.follow_live:
@@ -4700,42 +4969,110 @@ class MainWindow(QMainWindow):
             if not self.transfer_queue and not self.transfer_in_flight:self._start_transfer()
         else:self._schedule_frame_filter(data)
     def _timeline_pressed(self):
+        self.replay_render_pending_index=None
         self.timeline_dragging=True;self.follow_live=False;self.seeking_index=None
-        self.timeline_resume_after_drag=self.result_playing if self.loaded_result else bool(self.worker is not None and not self.is_paused)
+        self._timeline_preview_generation=getattr(self,"_timeline_preview_generation",0)+1
+        self.render_filter_generation+=1
+        if self.render_filter_future is not None and not self.render_filter_future.done():self.render_filter_future.cancel()
+        # Releasing the timeline is an explicit request to play from that time.
+        self.timeline_resume_after_drag=True
+        if self.worker is not None:self.worker.set_seek_target(None);self.seek_wait_index=None
         self.pending_frame=None;self.live_render_queue.clear();self.transfer_queue.clear();self.transfer_progress.setValue(0)
+        self._discard_transfer_on_callback=self.transfer_in_flight
+        self.last_transfer_page=-1;self.last_sent_isls={}
         if self.loaded_result and self.result_playing:self._toggle_result_playback()
         elif self.worker is not None and not self.is_paused:self._toggle_pause()
         if self.web_ready:self.web.page().runJavaScript("setTimelineDragging(true)")
-        self.status.setText("拖动时间轴：预览已计算帧，仿真计算仍按时间顺序进行")
+        self.status.setText("\u62d6\u52a8\u65f6\u95f4\u8f74\uff1a\u677e\u5f00\u540e\u4ece\u76ee\u6807\u65f6\u523b\u91cd\u65b0\u63a8\u6f14")
     def _timeline_released(self):
         self.timeline_dragging=False
+        self.render_filter_generation+=1
+        if self.render_filter_future is not None and not self.render_filter_future.done():self.render_filter_future.cancel()
+        self._timeline_preview_generation=getattr(self,"_timeline_preview_generation",0)+1
         if self.web_ready:self.web.page().runJavaScript("setTimelineDragging(false)")
         index = self.timeline.value()
+        latest=self.worker.latest_full_frame() if self.worker is not None else self.latest_full_frame
+        if self.worker is not None:
+            self.loaded_result=False;self.result_playing=False;self.result_play_timer.stop()
+            self.seek_wait_index=index;self.follow_live=False
+            self.transfer_frame_index=-1
+            self.summary_history.clear();self.frame_cache.clear()
+            self.worker.set_seek_target(index);self.is_paused=False;self.worker.set_paused(False)
+            self.status.setText(f"正在从 t={index*self.active_config.step_s:g} s 开始推演")
+            self.state_badge.setText("● 正在定位");self._sync_run_controls()
+            self.timeline_resume_after_drag=False
+            return
         if self.loaded_result:
-            self.follow_live=True
+            if self.worker is None:self.follow_live=True
             resume=self.timeline_resume_after_drag;self.timeline_resume_after_drag=False
             self.state_badge.setText("● 正在读取");self.status.setText(f"正在从结果包读取第 {index} 帧…")
-            def load_and_resume():
-                self._load_result_frame(index)
+            request_generation=self._timeline_preview_generation
+            def load_and_resume(attempt=0):
+                if request_generation!=self._timeline_preview_generation:return
+                if not self._load_result_frame(index):
+                    if attempt<50:QTimer.singleShot(100,lambda:load_and_resume(attempt+1))
+                    return
                 if resume and not self.result_playing:self._toggle_result_playback()
             QTimer.singleShot(0,load_and_resume);return
-        # A running planner is stateful. Jumping its calculation index leaves
-        # handovers and route assignments from the previous simulation time.
-        # The live timeline therefore previews completed cached frames only.
-        resume_live=self.timeline_resume_after_drag
+        # Fallback for a session without a readable result recording.
+        latest=self.worker.latest_full_frame() if self.worker is not None else self.latest_full_frame
+        if latest is not None and index>int(latest.get("index",-1)):
+            index=int(latest["index"]);self.timeline.setValue(index)
         frame=self.frame_cache.get(index)
-        if frame is None and self.worker is not None:
-            frame=self.worker.latest_full_frame()
+        if frame is None and latest is not None and index==int(latest.get("index",-1)):
+            frame=latest
+        preview_only=False
+        if frame is None:
+            frame=self._orbit_timeline_preview(index)
+            preview_only=frame is not None
         if frame is not None:
-            self.follow_live=resume_live
+            self.follow_live=False
             self.seeking_index=None
             self._show_full_frame(frame)
             self.timeline.setValue(int(frame["index"]))
-            self.status.setText("已预览已计算帧；仿真计算仍按时间顺序继续" if resume_live else
-                                "已预览已计算帧；继续仿真将返回实时画面")
-        if self.timeline_resume_after_drag and self.worker is not None:
-            self.is_paused=False;self.run_started_at=time.perf_counter();self.elapsed_phase="simulation";self.worker.set_paused(False);self.start_btn.setText("仿真运行中");self.start_btn.setEnabled(False);self.prepare_btn.setEnabled(False);self.state_badge.setText("● 运行中")
+            self.status.setText("历史轨道预览：仅卫星位置，未保存该帧调度与路由；点击继续仿真返回实时画面" if preview_only else
+                                "已显示缓存中的完整历史帧；点击继续仿真返回实时画面")
+        else:
+            latest=self.worker.latest_full_frame() if self.worker is not None else self.latest_full_frame
+            if latest is not None:self.timeline.setValue(int(latest["index"]))
+            self.status.setText("该时刻尚未计算，或没有可用轨道缓存")
         self.timeline_resume_after_drag=False
+    def _orbit_timeline_preview(self,index):
+        """Build an orbit-only preview from the precomputed position cache."""
+        prepared=self.prepared_metadata or {}
+        path=prepared.get("orbit_cache_path")
+        latest=self.worker.latest_full_frame() if self.worker is not None else self.latest_full_frame
+        if not path or latest is None or index<0 or index>int(latest.get("index",-1)):
+            return None
+        try:
+            import numpy as np
+            orbit=np.load(path,mmap_mode="r")
+            if index>=len(orbit):return None
+            plane_by_satellite=[]
+            shells=prepared.get("walker_shells") or []
+            if shells:
+                for shell in shells:
+                    count=int(shell["per_plane"])
+                    plane_by_satellite.extend(
+                        int(shell["plane_offset"])+plane
+                        for plane in range(int(shell["planes"])) for _ in range(count))
+            else:
+                per_plane=max(1,int(prepared.get("per_plane",1)))
+                plane_by_satellite=[sid//per_plane for sid in range(orbit.shape[1])]
+            rows=[[sid,plane_by_satellite[sid],round(float(row[0]),6),
+                   round(float(row[1]),6),round(float(row[2]),1)]
+                  for sid,row in enumerate(orbit[index])]
+            sim_time=float(index)*float(self.active_config.step_s)
+            epoch=datetime.fromisoformat(str(prepared["epoch"]).replace("Z","+00:00"))
+            frame={"index":index,"total":len(orbit),"time_s":sim_time,
+                   "absolute_time":(epoch+timedelta(seconds=sim_time)).isoformat(),
+                   "orbit_preview":True,"satellites":rows,"isls":[],"seams":[],
+                   "gsls":[],"traffic":[],"satellite_traffic":[]}
+            filtered=self._filter_frame(frame,self._filter_options())
+            filtered["_display_filtered"]=True
+            return filtered
+        except (OSError,ValueError,KeyError,IndexError):
+            return None
     def _timeline_moved(self, index):
         frame = self.frame_cache.get(index)
         time_s = frame["time_s"] if frame is not None else index * self.step.value()
@@ -4754,8 +5091,10 @@ class MainWindow(QMainWindow):
         if self.is_paused:
             restarting=self._simulation_at_end()
             if restarting:
-                self.status.setText("本次仿真已结束；重新仿真需重新生成基础数据")
-                return
+                self.worker.set_seek_target(0)
+                self.seek_wait_index=0
+                self.summary_history.clear();self.frame_cache.clear()
+                self.timeline.setValue(0)
             self.follow_live=True;self.seeking_index=None
             self.is_paused=False
             if restarting or self.current_full_frame is None or self.timeline.value()==0:
@@ -4769,7 +5108,12 @@ class MainWindow(QMainWindow):
         if self.worker is None: return
         if self.run_started_at is not None:
             self.run_elapsed_s+=max(0.0,time.perf_counter()-self.run_started_at);self.run_started_at=None
-        self.is_paused=True;self.worker.set_paused(True);self.start_btn.setText("继续仿真");self.start_btn.setEnabled(True);self._refresh_parameter_actions()
+        self.is_paused=True;self.worker.set_paused(True);self.follow_live=False
+        self.pending_frame=None;self.live_render_queue.clear();self.transfer_queue.clear()
+        self._discard_transfer_on_callback=self.transfer_in_flight
+        self.last_transfer_page=-1;self.last_sent_isls={}
+        if self.web_ready:self.web.page().runJavaScript("pauseSatelliteMotion()")
+        self.start_btn.setText("继续仿真");self.start_btn.setEnabled(True);self._refresh_parameter_actions()
         self.status.setText("时变推演已暂停，可查看结果或拖动时间轴");self.state_badge.setText("● 已暂停")
         self._sync_run_controls()
     @Slot(bool)
@@ -4802,7 +5146,8 @@ class MainWindow(QMainWindow):
             if request==getattr(self,"_last_ui_filter_request",None):return
             self._last_ui_filter_request=request
             self.worker.set_display_options(options)
-            if options["map_visible"] and full_frame is not None:self._schedule_frame_filter(full_frame)
+            shown_frame=full_frame if self.follow_live else self.current_full_frame
+            if options["map_visible"] and shown_frame is not None:self._schedule_frame_filter(shown_frame)
 
     def _schedule_frame_filter(self,frame):
         self.render_filter_generation+=1;generation=self.render_filter_generation;options=self._filter_options()
@@ -4822,6 +5167,10 @@ class MainWindow(QMainWindow):
     @Slot(dict,int)
     def _filtered_frame_ready(self,frame,generation):
         if self._closing or generation!=self.render_filter_generation:return
+        frame_index=int(frame.get("index",-1))
+        if self.timeline_dragging and frame_index!=self.timeline.value():return
+        if self.follow_live and self.latest_full_frame is not None and frame_index<int(self.latest_full_frame.get("index",-1)):return
+        if not self.follow_live and not self.timeline_dragging and self.current_full_frame is not None and frame_index!=int(self.current_full_frame.get("index",-1)):return
         append_diagnostic(str(Path(self.active_config.result_directory)/"time_variation.jsonl") if self.active_config and self.active_config.result_directory else "","frame_filtered",frame=frame.get("index",-1),page=self._filter_options()["page"],filter_ms=frame.pop("_render_filter_ms",0),filter_queue_ms=frame.pop("_render_filter_queue_ms",0),rows={name:len(frame.get(name,[])) for name in ("satellites","isls","seams","gsls","traffic","satellite_traffic")})
         self.live_render_queue.clear();self.pending_frame=frame
         if not self.transfer_queue and not self.transfer_in_flight:self._start_transfer()
@@ -4986,24 +5335,37 @@ class MainWindow(QMainWindow):
         """On-demand diagnostic; never runs in the per-second simulation loop."""
         positions=frame.get("satellites",[])
         source=int(source)
-        if source<0 or source>=len(positions) or not planned_links:return [],"本帧没有规划出口"
+        if source<0 or source>=len(positions) or not (planned_links or active_links):return [],"本帧没有规划出口"
         graph=_graph(positions,frame.get("isls",[]))
-        targets={int(link.get("satellite",-1)) for link in planned_links}
-        distance={source:0.};hops={source:0};queue=[(0.,source)];reached={}
+        comparison_links=list(planned_links)+list(active_links)
+        targets={int(link.get("satellite",-1)) for link in comparison_links}
+        best={source:(0,0.)};queue=[(0,0.,source)];reached={}
         while queue and len(reached)<len(targets):
-            length,node=heapq.heappop(queue)
-            if length!=distance.get(node):continue
-            if node in targets:reached[node]=(length,hops[node])
+            hop_count,length,node=heapq.heappop(queue)
+            if best.get(node)!=(hop_count,length):continue
+            if node in targets:reached[node]=(length,hop_count)
             for neighbor,edge_length in graph[node]:
-                candidate=length+edge_length
-                if candidate<distance.get(neighbor,math.inf):
-                    distance[neighbor]=candidate;hops[neighbor]=hops[node]+1
-                    heapq.heappush(queue,(candidate,neighbor))
+                candidate=(hop_count+1,length+edge_length)
+                if candidate<best.get(neighbor,(math.inf,math.inf)):
+                    best[neighbor]=candidate
+                    heapq.heappush(queue,(candidate[0],candidate[1],neighbor))
         current_feeder=int(current_route.get("feeder",-1)) if current_route else -1
+        # Compare alternatives against the selected allocation, not the
+        # entire source demand, which may already use several exits.
+        comparison_amount=(min(float(demand),max(0.,float(current_route.get("demand_gbps",0.))))
+                           if current_route else float(demand))
         candidates=[]
-        active_by_key={(int(link.get("gateway",-1)),int(link.get("satellite",-1))):link for link in active_links}
-        for planned in planned_links:
+        active_by_key={}
+        for link in active_links:
+            key=(int(link.get("gateway",-1)),int(link.get("satellite",-1)))
+            item=active_by_key.setdefault(key,{"rate_gbps":0.,"scheduled_gbps":0.,"gsl_distance_km":float(link.get("gsl_distance_km",0))})
+            item["rate_gbps"]+=max(0.,float(link.get("rate_gbps",0)))
+            item["scheduled_gbps"]+=max(0.,float(link.get("scheduled_gbps",0)))
+        seen_pairs=set()
+        for planned in comparison_links:
             gateway=int(planned.get("gateway",-1));feeder=int(planned.get("satellite",-1))
+            if (gateway,feeder) in seen_pairs:continue
+            seen_pairs.add((gateway,feeder))
             link=active_by_key.get((gateway,feeder))
             if feeder not in reached:
                 candidates.append({"gateway":gateway,"feeder":feeder,"hops":None,"isl_km":None,"gsl_km":None,
@@ -5019,12 +5381,18 @@ class MainWindow(QMainWindow):
             rate=max(0.,float(link.get("rate_gbps",0)))
             used=max(0.,float(link.get("scheduled_gbps",0)))
             spare=max(0.,rate-used)
+            current=feeder==current_feeder and (int(current_route.get("gateway",gateway))==gateway if current_route else True)
+            # The current source already occupies capacity on its selected exit.
+            # Compare it with the capacity that would be available after releasing
+            # its own allocation; other exits can use only their actual spare.
+            usable=spare+(max(0.,float(current_route.get("demand_gbps",0))) if current else 0.)
             candidates.append({"gateway":gateway,"feeder":feeder,
                 "hops":hop_count,"isl_km":round(isl_m/1000,1),"gsl_km":round(gsl_km,1),
                 "delay_ms":round((isl_m/1000+gsl_km)/299.792458,3),
-                "spare_gbps":round(spare,4),"current":feeder==current_feeder,
-                "enough":spare+1e-6>=demand,"status":"馈电余量足够" if spare+1e-6>=demand else "馈电余量不足"})
-        candidates.sort(key=lambda item:(item["delay_ms"] is None,item["delay_ms"] if item["delay_ms"] is not None else math.inf,-item["spare_gbps"]))
+                "spare_gbps":round(spare,4),"current":current,
+                "enough":usable+1e-6>=comparison_amount,"status":"当前承载中" if current else
+                    "馈电余量足够" if spare+1e-6>=comparison_amount else "馈电余量不足"})
+        candidates.sort(key=lambda item:(item["delay_ms"] is None,item["hops"] if item["hops"] is not None else math.inf,item["delay_ms"] if item["delay_ms"] is not None else math.inf,-item["spare_gbps"]))
         displayed=candidates[:5]
         gateways=sorted({item["gateway"] for item in candidates})
         for gateway in gateways:
@@ -5036,14 +5404,22 @@ class MainWindow(QMainWindow):
         if current is not None and current not in displayed:displayed.append(current)
         viable=next((item for item in candidates if item["enough"] and not item["current"]),None)
         actual_delay=float(current_route.get("propagation_delay_ms",0)) if current_route else math.inf
-        if current is not None and current["delay_ms"] is not None and current["delay_ms"]+0.5<actual_delay:
-            conclusion="同一馈电出口存在更短的当前 ISL 路径；现行有效旧路径未主动重选"
-        elif viable is None:conclusion="没有其他可达且余量足以承载本星全部业务的规划出口"
-        elif current is None:conclusion="存在可用规划出口，但本星当前未走该出口；请核查未送达原因"
-        elif viable["delay_ms"]+0.5<actual_delay:
-            conclusion="存在更短且余量足够的出口；当前调度保留了仍有效的原路径"
-        else:conclusion="当前路径与可承载的最近出口相比没有明显绕行"
-        return displayed,conclusion+"；绿色站星线仅表示该馈电链路有余量，不表示本星到出口的 ISL 路径更短或沿途容量充足"
+        if current is not None and current_route and current["delay_ms"] is not None:
+            current["actual_hops"]=int(current_route.get("hops",0))
+            current["actual_delay_ms"]=round(actual_delay,3)
+            current["extra_delay_ms"]=round(max(0.,actual_delay-current["delay_ms"]),3)
+        actual_hops=int(current_route.get("hops",0)) if current_route else math.inf
+        if current is not None and current["hops"] is not None and current["hops"]<actual_hops:
+            conclusion="\u540c\u4e00\u51fa\u53e3\u5b58\u5728\u8df3\u6570\u66f4\u5c11\u7684\u8def\u5f84"
+        elif viable is None:
+            conclusion="\u5176\u4ed6\u51fa\u53e3\u5f53\u524d\u4f59\u91cf\u4e0d\u8db3\u4ee5\u627f\u8f7d\u6240\u9009\u8def\u5f84\u7684\u4e1a\u52a1\u91cf"
+        elif current is None:
+            conclusion="\u5b58\u5728\u53ef\u7528\u51fa\u53e3\uff0c\u9700\u6838\u67e5\u5f53\u524d\u4e1a\u52a1\u5206\u914d"
+        elif viable["hops"]<actual_hops:
+            conclusion="\u5b58\u5728\u8df3\u6570\u66f4\u5c11\u4e14\u4f59\u91cf\u8db3\u591f\u7684\u51fa\u53e3"
+        else:
+            conclusion="\u5f53\u524d\u5269\u4f59\u5bb9\u91cf\u4e0b\uff0c\u672a\u53d1\u73b0\u53ef\u66ff\u6362\u7684\u66f4\u5c11\u8df3\u51fa\u53e3\uff1b\u5176\u4ed6\u4e1a\u52a1\u53ef\u80fd\u5df2\u5360\u7528\u5bb9\u91cf"
+        return displayed,conclusion+"；此处按当前 ISL 连通性和馈电口容量比较，未设置逐条 ISL 带宽上限"
     @Slot(int,int)
     def _satellite_exit_comparison_requested(self,satellite_id,frame_index):
         self._satellite_path_requested(satellite_id,frame_index,compare_exits=True)
@@ -5076,7 +5452,7 @@ class MainWindow(QMainWindow):
         active_routes=[row for row in run.get("routes",[]) if int(row.get("source",-1))==int(satellite_id)]
         planned_route=next((row for row in execution.get("routes",[]) if int(row.get("source",-1))==int(satellite_id)),None)
         # A source may split traffic over several planned exits.  The map shows
-        # the route carrying the most traffic, not an arbitrary list entry.
+        # The map shows the route carrying the most traffic.
         route=max(active_routes,key=lambda row:float(row.get("demand_gbps",0))) if active_routes else planned_route
         demand_row=next((row for row in frame.get("satellite_traffic",[]) if int(row[0])==int(satellite_id)),None)
         demand=float(demand_row[1]) if demand_row else 0.;landing_demand=demand*float(self.active_config.traffic_landing_percent)/100. if self.active_config else demand
@@ -5190,6 +5566,11 @@ class MainWindow(QMainWindow):
         append_diagnostic(str(Path(self.active_config.result_directory)/"time_variation.jsonl") if self.active_config and self.active_config.result_directory else "",
                           "satellite_path_detail",frame=int(frame_index),satellite=int(satellite_id),
                           compare_exits=bool(compare_exits),had_route=bool(route),reason=reason,
+                          selected_route=({"source":int(route.get("source",satellite_id)),"feeder":int(route.get("feeder",-1)),
+                              "gateway":route.get("gateway"),"hops":int(route.get("hops",len(path)-1)),
+                              "demand_gbps":float(route.get("demand_gbps",0.)),"path":list(path)} if route else None),
+                          exit_comparison=detail.get("exit_comparison") if compare_exits else None,
+                          exit_comparison_conclusion=detail.get("exit_comparison_conclusion") if compare_exits else None,
                           isl_count=len(frame.get("isls",[])),detail_ms=round((time.perf_counter()-detail_started_at)*1000,1),
                           traffic_detail_ms=round(traffic_detail_ms,1),isl_detail_ms=round(isl_detail_ms,1),
                           compare_detail_ms=round(compare_detail_ms,1))
@@ -5204,11 +5585,25 @@ class MainWindow(QMainWindow):
                 "traffic":True,"serviceAreas":True,"trafficRegions":True,"trafficCoverage":False,
                 "trafficLinks":True,"seam":True,"latitude":True}
     def _start_transfer(self):
-        if self.live_render_queue:
+        if self.live_render_queue and self.pending_frame is not None:
+            # The filtered and direct-render paths can complete in either order.
+            # Present the newest live frame instead of replaying an older pending
+            # frame immediately after it, which makes satellites appear to step
+            # backwards on the map.
+            live_frame=self.live_render_queue.pop()
+            pending_frame=self.pending_frame
+            self.live_render_queue.clear();self.pending_frame=None
+            frame=(live_frame if self.follow_live and
+                   int(live_frame.get("index",-1))>=int(pending_frame.get("index",-1))
+                   else pending_frame)
+        elif self.live_render_queue:
             frame=self.live_render_queue.popleft()
         elif self.pending_frame is not None:
             frame=self.pending_frame;self.pending_frame=None
         else:return
+        if (self.worker is not None and not self.is_paused and self.follow_live and
+                int(frame.get("index",-1))<int(getattr(self,"transfer_frame_index",-1))):
+            return
         self.transfer_frame_index=frame.get("index",-1);self.transfer_started_at=time.perf_counter()
         self.transfer_is_final_frame=(self.transfer_frame_index==int(frame.get("total",0))-1)
         self.transfer_frame_time=frame.get("time_s",0);self.transfer_absolute_time=frame.get("absolute_time","--")
@@ -5300,7 +5695,13 @@ class MainWindow(QMainWindow):
                 callback_ms=round(callback_ms,1),js_ms=round(js_ms,1),
                 callback_wait_ms=round(max(0.,callback_ms-js_ms),1))
         self.transfer_in_flight=False;self.transfer_progress.setValue(value)
+        if self._discard_transfer_on_callback:
+            self._discard_transfer_on_callback=False
+            QTimer.singleShot(0,self._send_next)
+            return
         if not self.transfer_queue and self.active_config:
+            if self.loaded_result and self.replay_render_pending_index==getattr(self,"transfer_frame_index",-1):
+                self.replay_render_pending_index=None
             if not self.timeline_dragging:
                 self.timeline.setValue(getattr(self,"transfer_frame_index",0));self.timeline_label.setText(f't={getattr(self,"transfer_frame_time",0):g} s')
                 self._update_absolute_time_display()
@@ -5374,7 +5775,7 @@ class MainWindow(QMainWindow):
             for name,table in tables:
                 path=output/f"{name}.csv"
                 if name=="规划方案_馈电链路" and self.planning_results.offline_catalog:
-                    headers=["生效时刻","雨衰工况","信关站","规划馈电卫星","5分钟采样最低仰角","规划采用雨衰 dB","Es/N0 dB","调制编码","规划容量 Gb/s","雨衰等级","TLE名称","TLE第1行","TLE第2行"]
+                    headers=["生效时刻","雨衰工况","信关站","规划馈电卫星","5分钟采样最低仰角","规划采用雨衰 dB","Es/N0 dB","调制编码","规划容量 Gb/s","站点雨况设定","TLE名称","TLE第1行","TLE第2行"]
                     rows=[]
                     for plan in self.planning_results.offline_catalog:
                         valid_from=float(plan.get("valid_from_s",0));time_text=f"{int(valid_from//60):02d}:{int(valid_from%60):02d}"
@@ -5382,7 +5783,7 @@ class MainWindow(QMainWindow):
                             rows.append([time_text,_rain_severity_text(plan.get("rain_grade","--")),f"GW-{int(link.get('gateway',0))+1:02d}",
                                 f"SAT-{int(link.get('satellite',0))+1:05d}",f"{float(link.get('elevation_deg',0)):.2f}°",
                                 f"{float(link.get('rain_attenuation_db',0)):.2f}",f"{float(link.get('snr_db',0)):.2f}",link.get("modcod","--"),
-                                f"{float(link.get('rate_gbps',0)):.3f}",_rain_severity_text(link.get("rain_severity","--")),
+                                f"{float(link.get('rate_gbps',0)):.3f}",_station_rain_setting_text(link.get("rain_severity","--")),
                                 (link.get("tle") or {}).get("name",""),(link.get("tle") or {}).get("line1",""),(link.get("tle") or {}).get("line2","")])
                     with path.open("w",encoding="utf-8-sig",newline="") as stream:
                         writer=csv.writer(stream);writer.writerow(headers);writer.writerows(rows)
@@ -5620,9 +6021,14 @@ class MainWindow(QMainWindow):
             self.worker._latest_full_frame=None
             self.worker._offline_catalog=[]
             self.worker=None;self.thread=None;self.prepared_ready=False
+            if self.result_store is not None:
+                self.loaded_frame_indices=self.result_store.frame_indices()
+                self.loaded_result=bool(self.loaded_frame_indices)
+                self.result_frame_position=max(0,len(self.loaded_frame_indices)-1)
+                self.result_playing=False
             self.offline_planning_started_at=None;self.busy_overlay.stop()
             self.prepare_btn.setText("生成基础数据");self.prepare_btn.setEnabled(True)
-            self.start_btn.setEnabled(False);self.stop_btn.setEnabled(False)
+            self.start_btn.setEnabled(self.loaded_result);self.start_btn.setText("播放结果" if self.loaded_result else "开始仿真");self.stop_btn.setEnabled(self.loaded_result)
             self._set_scenario_editable(True);self._refresh_parameter_actions()
             self.status.setText("仿真完成；天线核查文件："+audit_directory if audit_directory else "仿真完成；可继续查看和导出结果")
             self.state_badge.setText("● 已完成")
@@ -5656,7 +6062,7 @@ class MainWindow(QMainWindow):
         elif restart_all:QTimer.singleShot(0,self._run_all_stages)
     def stop_simulation(self):
         self._one_click_running=False;self._run_all_after_stop=False;self.regenerate_pending=False
-        if self.loaded_result:
+        if self.loaded_result and self.worker is None:
             self.result_play_timer.stop(); self.result_playing=False; self.loaded_result=False; self.loaded_frame_indices=[]
             if self.result_store:self.result_store.close(); self.result_store=None
             self.frame_cache.clear(); self.current_full_frame=None; self.latest_full_frame=None; self.active_config=None;self.prepared_metadata=None; self.prepared_ready=False
@@ -5665,6 +6071,8 @@ class MainWindow(QMainWindow):
             self._reset_one_click_run()
             return
         if self.worker:
+            self.result_play_timer.stop();self.result_playing=False;self.loaded_result=False;self.loaded_frame_indices=[];self.seek_wait_index=None
+            self.worker.set_seek_target(None)
             self.user_stopping = True; self.stop_btn.setEnabled(False); self.start_btn.setEnabled(False)
             self.busy_overlay.stop();self.offline_planning_started_at=None
             self.state_badge.setText("● 正在停止")
@@ -5704,6 +6112,7 @@ def run_app():
 
 if __name__ == "__main__":
     run_app()
+
 
 
 
