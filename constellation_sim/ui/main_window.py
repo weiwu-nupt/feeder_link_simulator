@@ -2481,7 +2481,7 @@ class SimulationWorker(QObject):
                         rain_model=[cfg.rain_enabled,cfg.rain_source],
                         geo_geometry=[cfg.geo_center_longitude_deg,cfg.geo_longitude_spacing_deg,cfg.geo_altitude_km])
                     if planner.config.selection_strategy=="window_margin":offline_spec.update(cache_version=44,algorithm_version=60,objective_formula="weighted_window_mean_capacity_delay_v4",selection_strategy="window_margin",window_sampling="six_points_mean_and_min_rate_v1")
-                    if planner.config.selection_strategy=="slot_tracking":offline_spec.update(cache_version=103,algorithm_version=123,selection_strategy="slot_tracking",slot_seconds=60,transition_route_seconds=15,max_slot_pointing_change_deg=planner.config.max_slot_pointing_change_deg,antenna_steering=[planner.config.antenna_steering_type,planner.config.antenna_az_slew_deg_s,planner.config.antenna_el_slew_deg_s,planner.config.antenna_acquisition_s,planner.config.electronic_switch_ms,planner.config.antenna_switch_window_s,planner.config.electronic_scan_from_zenith_deg,planner.config.antenna_az_accel_deg_s2,planner.config.antenna_el_accel_deg_s2],standby_rf_transfer_s=planner.config.standby_rf_transfer_s,antenna_matching="optimizer_first_handover_v7",regional_landing="bounded_end_to_end_delay_v2",modcod_standard="DVB-S2+S2X_normal_frames")
+                    if planner.config.selection_strategy=="slot_tracking":offline_spec.update(cache_version=103,algorithm_version=125,selection_strategy="slot_tracking",slot_seconds=60,transition_route_seconds=15,max_slot_pointing_change_deg=planner.config.max_slot_pointing_change_deg,antenna_steering=[planner.config.antenna_steering_type,planner.config.antenna_az_slew_deg_s,planner.config.antenna_el_slew_deg_s,planner.config.antenna_acquisition_s,planner.config.electronic_switch_ms,planner.config.antenna_switch_window_s,planner.config.electronic_scan_from_zenith_deg,planner.config.antenna_az_accel_deg_s2,planner.config.antenna_el_accel_deg_s2],standby_rf_transfer_s=planner.config.standby_rf_transfer_s,antenna_matching="optimizer_first_handover_v7",regional_landing="bounded_end_to_end_delay_v2",modcod_standard="DVB-S2+S2X_normal_frames")
                     offline_spec["feeder_link_mode"]=planner.config.feeder_link_mode
                     offline_spec["priority_routing_version"]="hotspot_hops_shell_v2"
                     offline_spec_hash=hashlib.sha256(json.dumps(offline_spec,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8")).hexdigest()
@@ -2568,19 +2568,20 @@ class SimulationWorker(QObject):
                                 slot_priority={sid:min(amount,slot_traffic_by_satellite.get(sid,amount)) for sid,amount in slot_priority.items()}
                                 # Use the same four traffic samples as the phase plan
                                 # when selecting feeders, without changing actual demand.
-                                forecast_traffic={};forecast_priority={}
+                                forecast_traffic={};forecast_priority={};forecast_samples=[]
                                 for sample_offset in (0,15,30,45):
                                     sample_frame=min(total_frames-1,max(0,round((slot_time+sample_offset)/cfg.step_s)))
                                     sample_grid,sample_traffic,_=read_traffic_cache_frame(traffic_source,sample_frame)
                                     sample_by_satellite={int(row[0]):max(0.,float(row[1])) for row in sample_traffic}
+                                    forecast_samples.append(sample_by_satellite)
                                     sample_priority=priority_traffic_by_satellite(sample_grid,cfg.priority_task_regions,include_hotspots=True)
                                     for sid,amount in sample_by_satellite.items():forecast_traffic[sid]=forecast_traffic.get(sid,0.)+amount/4.
                                     for sid,amount in sample_priority.items():
                                         sid=int(sid);forecast_priority[sid]=forecast_priority.get(sid,0.)+min(float(amount),sample_by_satellite.get(sid,0.))/4.
-                                slot_inputs.append((slot_time,slot_positions,slot_links,slot_gsls,slot_traffic,slot_priority,slot_regions,next_slot_visible_pairs,forecast_traffic,forecast_priority))
+                                slot_inputs.append((slot_time,slot_positions,slot_links,slot_gsls,slot_traffic,slot_priority,slot_regions,next_slot_visible_pairs,forecast_traffic,forecast_priority,forecast_samples))
                             for grade,scenario_percentile in grades:
                                 plan_started=time.perf_counter();slot_plans=[];previous_slot_plan=previous_slot_plan_by_grade.get(grade)
-                                for slot_time,slot_positions,slot_links,slot_gsls,slot_traffic,slot_priority,slot_regions,next_slot_visible_pairs,forecast_traffic,forecast_priority in slot_inputs:
+                                for slot_time,slot_positions,slot_links,slot_gsls,slot_traffic,slot_priority,slot_regions,next_slot_visible_pairs,forecast_traffic,forecast_priority,forecast_samples in slot_inputs:
                                     if self._stop.is_set():return
                                     # Check the actual one-second axis motion for
                                     # selected links.  Near zenith, a small LOS
@@ -2593,7 +2594,7 @@ class SimulationWorker(QObject):
                                             rain_scenario_percentile=None,rain_grade=grade,commit=False,
                                             priority_traffic=slot_priority,priority_traffic_regions=slot_regions,
                                             previous_plan=previous_slot_plan,next_slot_visible_pairs=next_slot_visible_pairs,
-                                            forecast_traffic=forecast_traffic,forecast_priority=forecast_priority)
+                                            forecast_traffic=forecast_traffic,forecast_priority=forecast_priority,forecast_samples=forecast_samples)
                                         if planner.config.antenna_steering_type!="mechanical":break
                                         invalid=set()
                                         previous_antennas={(int(row["gateway"]),int(row["antenna_id"])):int(row["satellite"])
@@ -2838,6 +2839,11 @@ class SimulationWorker(QObject):
                     self.offline_planning_ready.emit(catalog);self.progress.emit(100,f"离线规划完成：{len(catalog)}个方案，用时 {total_planning_ms/1000:.1f}s")
                     continue
                 if paused:
+                    # Wait for the final map callback before re-enabling cyclic GC.
+                    # The deadline also covers a hidden or unresponsive page.
+                    if (self.completed_naturally and not self._final_frame_presented.is_set()
+                            and time.perf_counter()<final_presentation_deadline):
+                        next_due=time.perf_counter();self._stop.wait(0.03);continue
                     if gc_was_enabled and not gc.isenabled():gc.enable()
                     next_due=time.perf_counter();self._stop.wait(0.03);continue
                 frame_index = next_frame
@@ -2847,6 +2853,14 @@ class SimulationWorker(QObject):
                 # NumPy/graph stages, producing 0.6-1.1 s random stalls. Refcount
                 # cleanup remains active; defer cyclic collection until pause/end.
                 if gc.isenabled():gc.disable()
+                # Load the static ITU rain maps before starting the first-frame
+                # processing clock. They are immutable and cached by rain_model.
+                if frame_index==0 and cfg.rain_enabled:
+                    from constellation_sim.algorithm.rain_model import _itu_grid
+                    preload_started=time.perf_counter()
+                    if any(station.get("rain_height_km") in (None,"") for station in cfg.stations):_itu_grid("h0")
+                    if any(station.get("rain_rate_001_mmh") in (None,"") for station in cfg.stations):_itu_grid("r001")
+                    append_diagnostic(diagnostic_path,"rain_maps_preloaded",duration_ms=round((time.perf_counter()-preload_started)*1000,3))
                 wall_start = time.perf_counter(); sim_time = min(frame_index * cfg.step_s, cfg.duration_s)
                 if planner is not None and self._offline_catalog:
                     epoch_start=min(300,int(sim_time//300)*300)
@@ -2965,6 +2979,7 @@ class SimulationWorker(QObject):
                       "planner_update_ms":timings["planner_update_ms"],
                       "pointing_audit_ms":timings["pointing_audit_ms"],
                       "initial_evaluation_ms":context.get("initial_evaluation_ms",0),
+                      "initial_evaluation_detail_ms":context.get("initial_evaluation_detail_ms",{}),
                       "final_evaluation_ms":context.get("final_evaluation_ms",0),
                       "route_search_ms":context.get("route_search_ms",0),
                       "shared_search_ms":context.get("shared_search_ms",0),
@@ -3133,6 +3148,7 @@ class SimulationWorker(QObject):
                 next_frame = frame_index + 1
                 if next_frame >= total_frames:
                     self.completed_naturally=True
+                    final_presentation_deadline=time.perf_counter()+10.0
                     next_frame=total_frames-1
                     with self._control_lock:self._paused=True
                     self.paused_changed.emit(True)
@@ -5221,19 +5237,17 @@ class MainWindow(QMainWindow):
             related={int(item[0]) for row in frame.get("traffic",[]) for item in row[6]};visible_satellites&=related
         elif page==2:
             planning=frame.get("planning") or {};related=set()
-            # Keep business-source satellites pickable on the planning map.
-            # Their intermediate ISL path is fetched only after a click.
             related.update(int(row[0]) for row in frame.get("satellite_traffic",[]) if float(row[1])>0)
             for plan in [planning.get("active_plan")]+list(planning.get("plans") or []):
                 if not plan:continue
                 related.update(int(link.get("satellite")) for link in plan.get("links",[]) if link.get("satellite") is not None)
             active=planning.get("active_evaluation") or {}
-            related.update(int(link.get("satellite")) for link in active.get("active_links",[]) if link.get("satellite") is not None)
+            active_feeders={int(link["satellite"]) for link in active.get("active_links",[]) if link.get("satellite") is not None}
+            related.update(active_feeders)
             if related:visible_satellites&=related
-            # Preserve the identity of every planned feeder on the map for
-            # the full five-minute interval, even across display-plane filters.
             source_plan=planning.get("active_plan") or {}
             visible_satellites.update(int(link["satellite"]) for link in source_plan.get("links",[]) if link.get("satellite") is not None)
+            visible_satellites.update(active_feeders)
         filtered = {k:v for k,v in frame.items() if not k.startswith("_") and k not in ("satellites","isls","seams","gsls","traffic","satellite_traffic")}
         filtered["satellites"] = [row for row in frame["satellites"] if row[0] in visible_satellites]
         filtered["isls"] = ([row for row in frame["isls"]

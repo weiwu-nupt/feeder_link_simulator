@@ -415,48 +415,38 @@ def _bind_routes_to_links(routes,links):
             if left<=1e-9:break
     return bound,used
 
-def _k_nearest_candidate_options(g,candidates,demands,k=3):
-    """Return at most K reachable feeder choices for every traffic satellite.
-
-    Candidate labels propagate together in one graph search.  The graph keeps
-    only its K best labels at each node, avoiding one Dijkstra run per feeder.
-    Initial distance includes the candidate's feeder-link distance.
-    """
+def _k_nearest_candidate_options(g,candidates,demands,k=3,source_planes=None):
+    """Shared shortest-distance candidates, retaining hop counts for scoring."""
     k=max(1,int(k));labels=[{} for _ in g];queue=[]
-    # A gateway-satellite pair is one label: the same satellite can have
-    # different GSL distances to different gateways.
     for index,item in enumerate(candidates):
         node=int(item["satellite"])
         if not 0<=node<len(g):continue
-        distance=max(0.,float(item.get("gsl_distance_km",0)))*1000.
+        value=(max(0.,float(item.get("gsl_distance_km",0)))*1000.,0,0)
         bucket=labels[node]
         if len(bucket)>=k:
-            worst_index,worst_distance=max(bucket.items(),key=lambda item:item[1])
-            if distance>=worst_distance:continue
+            worst_index,worst=max(bucket.items(),key=lambda item:item[1])
+            if value>=worst:continue
             del bucket[worst_index]
-        bucket[index]=distance;heapq.heappush(queue,(distance,node,index))
+        bucket[index]=value;heapq.heappush(queue,(value[0],value[1],value[2],node,index))
     while queue:
-        distance,node,index=heapq.heappop(queue)
-        if labels[node].get(index)!=distance:continue
+        distance,hops,cross,node,index=heapq.heappop(queue)
+        if labels[node].get(index)!=(distance,hops,cross):continue
         for neighbor,edge_distance in g[node]:
-            candidate_distance=distance+edge_distance;bucket=labels[neighbor]
+            cross_step=int(source_planes is not None and source_planes.get(node)!=source_planes.get(neighbor))
+            value=(distance+edge_distance,hops+1,cross+cross_step);bucket=labels[neighbor]
             previous=bucket.get(index)
-            if previous is not None and previous<=candidate_distance:continue
+            if previous is not None and previous<=value:continue
             if previous is None and len(bucket)>=k:
-                worst_index,worst_distance=max(bucket.items(),key=lambda item:item[1])
-                if candidate_distance>=worst_distance:continue
+                worst_index,worst=max(bucket.items(),key=lambda item:item[1])
+                if value>=worst:continue
                 del bucket[worst_index]
-            bucket[index]=candidate_distance;heapq.heappush(queue,(candidate_distance,neighbor,index))
-    demand_labels={}
-    for source,demand in demands.items():
-        if not (0<=source<len(labels)):continue
-        demand_labels[source]=(float(demand),labels[source])
+            bucket[index]=value;heapq.heappush(queue,(value[0],value[1],value[2],neighbor,index))
     options=[[] for _ in candidates]
-    for candidate_index,candidate in enumerate(candidates):
-        for source,(demand,source_labels) in demand_labels.items():
-            total_distance=source_labels.get(candidate_index)
-            if total_distance is not None:options[candidate_index].append((source,demand,total_distance/1000/C_KM_PER_MS))
-    for rows in options:rows.sort(key=lambda row:row[2])
+    for source,demand in demands.items():
+        if not 0<=source<len(labels):continue
+        for candidate_index,(distance,hops,cross) in labels[source].items():
+            options[candidate_index].append((source,float(demand),distance/1000/C_KM_PER_MS,hops,cross))
+    for rows in options:rows.sort(key=lambda row:(row[2],row[3]))
     return options
 
 def _normalized_objective_weights(capacity_weight,delay_weight):
@@ -857,27 +847,28 @@ def _repair_routes_local(g,demands,feeder_capacities,feeder_gsl_distances=None,
 def _build_realtime_shared_exits(graph,feeders,max_labels=6,budget_ms=100.,start_offset=0):
     """One bounded reverse BFS for all sources in the current frame.
 
-    A label stores the feeder and the next hop towards it.  FIFO traversal
-    discovers labels by increasing ISL hops; distance breaks allocation ties.
+    A label stores the feeder and the next hop towards it. A priority queue
+    minimizes hop count first and distance within equal-hop paths.
     """
     started=time.perf_counter();limit=max(1,int(max_labels));labels=[{} for _ in graph]
-    queue=deque();feeders=sorted(set(int(value) for value in feeders if 0<=int(value)<len(graph)))
+    queue=[];feeders=sorted(set(int(value) for value in feeders if 0<=int(value)<len(graph)))
     if feeders:
         offset=int(start_offset)%len(feeders);feeders=feeders[offset:]+feeders[:offset]
     for feeder in feeders:
-        labels[feeder][feeder]=(-1,0,0.);queue.append((feeder,feeder))
-    pruned=False;processed=0;expired=False
+        heapq.heappush(queue,(0,0.,feeder,feeder,-1))
+    pruned=False;processed=0;expired=False;popped=0
     while queue:
-        if processed%512==0 and (time.perf_counter()-started)*1000>=budget_ms:
+        if popped%512==0 and (time.perf_counter()-started)*1000>=budget_ms:
             expired=True;break
-        node,feeder=queue.popleft();next_node,hops,distance=labels[node][feeder];processed+=1
+        hops,distance,feeder,node,next_node=heapq.heappop(queue);popped+=1
+        bucket=labels[node]
+        if feeder in bucket:continue
+        if len(bucket)>=limit:
+            pruned=True;continue
+        bucket[feeder]=(next_node,hops,distance);processed+=1
         for neighbor,edge_distance in graph[node]:
-            bucket=labels[neighbor]
-            if feeder in bucket:continue
-            if len(bucket)>=limit:
-                pruned=True;continue
-            bucket[feeder]=(node,hops+1,distance+edge_distance)
-            queue.append((neighbor,feeder))
+            if feeder not in labels[neighbor]:
+                heapq.heappush(queue,(hops+1,distance+edge_distance,feeder,neighbor,node))
     return {"labels":labels,"elapsed_ms":(time.perf_counter()-started)*1000,
             "complete":not expired and not pruned,"expired":expired,"pruned":pruned,
             "feeder_count":len(feeders),"max_labels":limit,"processed_labels":processed,"pending_labels":len(queue)}
@@ -1577,7 +1568,7 @@ class SlowFastLoopPlanner:
                                   "rain_scenario_percentile":rain_scenario_percentile,"rain_actual_db":rain["actual_attenuation_db"],
                                   "rain_rate_mmh":forecast_rain_rate_mmh(self.stations[int(gid)],t) if rain_grade and self.config.rain_enabled and self.config.rain_field=="forecast" else synthetic_surface_rain_rate_mmh(self.stations[int(gid)],rain_grade or "中雨",t) if self.config.rain_enabled and self.config.rain_field=="synthetic_field" else rain["rain_rate_mmh"],"rain_severity":self.stations[int(gid)].get("rain_grade") or rain_grade or rain["severity"]})
         return out
-    def _select(self,candidates,g,demands,capacity_only=False,priority_demands=None):
+    def _select(self,candidates,g,demands,capacity_only=False,priority_demands=None,source_planes=None,forecast_samples=None):
         component_demand=_component_demand(g,demands)
         component_by_node=_component_ids(g)
         if demands:candidates=[x for x in candidates if component_demand[x["satellite"]]>0]
@@ -1585,7 +1576,7 @@ class SlowFastLoopPlanner:
         capacity_weight,delay_weight=_normalized_objective_weights(self.config.capacity_weight,self.config.delay_weight)
         total_demand=max(sum(demands.values()),1e-12);delay_reference=max(.001,float(self.config.delay_reference_ms))
         def select_with_k(k):
-            options=_k_nearest_candidate_options(g,candidates,demands,k)
+            options=_k_nearest_candidate_options(g,candidates,demands,k,source_planes)
             remaining={i:self._gateway_limit(i) for i,_s in enumerate(self.stations)}
             unmet={int(source):float(value) for source,value in demands.items()}
             priority_unmet={int(source):min(float(value),unmet.get(int(source),0.)) for source,value in (priority_demands or {}).items()}
@@ -1597,12 +1588,12 @@ class SlowFastLoopPlanner:
                     if remaining.get(gateway,0)<=0 or used.get(satellite,0)>=(2 if self.config.feeder_link_mode=="dual" else 1):continue
                     capacity=max(0.,float(item["rate_gbps"]));delivered=0.;weighted_delay=0.;allocation=[];assigned={};priority_gain=0.;priority_weighted_delay=0.
                     for priority_pass in (True,False):
-                        for source,_demand,delay in options[index]:
+                        for source,_demand,delay,hops,cross in options[index]:
                             left=max(0.,unmet.get(source,0.)-assigned.get(source,0.))
                             if priority_pass:left=min(left,priority_unmet.get(source,0.))
                             amount=min(left,capacity-delivered)
                             if amount<=0:continue
-                            delivered+=amount;weighted_delay+=amount*delay;allocation.append((source,amount,delay))
+                            delivered+=amount;weighted_delay+=amount*delay;allocation.append((source,amount,delay,hops,cross))
                             assigned[source]=assigned.get(source,0.)+amount
                             if priority_pass:priority_gain+=amount;priority_weighted_delay+=amount*delay
                             if delivered>=capacity-1e-12:break
@@ -1612,7 +1603,15 @@ class SlowFastLoopPlanner:
                     score,capacity_score,delay_gain,delay_score=_marginal_utility(
                         delivered,average_delay,total_demand,capacity_weight,delay_weight,delay_reference)
                     diversity,minimum_angle,plane_bonus=_candidate_diversity(item,selected,self.config.feeder_diversity_target_deg)
-                    evaluated.append((delivered,score,diversity,minimum_angle,plane_bonus,index,allocation,average_delay,capacity_score,delay_gain,delay_score,priority_gain,priority_weighted_delay))
+                    evaluated.append((delivered,score,diversity,minimum_angle,plane_bonus,index,allocation,average_delay,capacity_score,delay_gain,delay_score,priority_gain,priority_weighted_delay,
+                        sum(amount*hops for _source,amount,_delay,hops,_cross in allocation)/delivered,
+                        sum(amount*cross for _source,amount,_delay,_hops,cross in allocation)/delivered,
+                        max((sum(amount*min(4.,float(sample.get(source,0.))/max(float(demands.get(source,0.)),1e-12))*cross
+                                 for source,amount,_delay,_hops,cross in allocation)/
+                             max(1e-12,sum(amount*min(4.,float(sample.get(source,0.))/max(float(demands.get(source,0.)),1e-12))
+                                 for source,amount,_delay,_hops,_cross in allocation))
+                             for sample in (forecast_samples or [])
+                             if any(float(sample.get(source,0.))>1e-12 for source,*_ in allocation)),default=0.)))
                 if not evaluated:break
                 # When remaining station slots can cover the unmet business,
                 # let delay and angular diversity decide among useful links.
@@ -1666,7 +1665,7 @@ class SlowFastLoopPlanner:
                     best_priority_gain=max(row[11] for row in eligible)
                     if best_priority_gain>1e-9:
                         near_capacity=[row for row in eligible if row[11]+1e-9>=.95*best_priority_gain]
-                        chosen_row=min(near_capacity,key=lambda row:(row[12]/max(row[11],1e-12)-
+                        chosen_row=min(near_capacity,key=lambda row:(row[12]/max(row[11],1e-12)+.15*row[13]+.25*row[15]-
                             (.2 if candidates[row[5]].get("retained_feeder") and
                                 candidates[row[5]].get("next_slot_visible") else 0.),-row[11],-row[0]))
                     else:chosen_row=max(eligible,key=lambda row:(row[0],-row[7]))
@@ -1682,6 +1681,8 @@ class SlowFastLoopPlanner:
                         # Continuing a feeder that expires at the next boundary
                         # must not win solely because it avoids one handover.
                         utility=capacity_weight*margin_norm+delay_weight*delay_norm
+                        if self.config.selection_strategy=="slot_tracking":
+                            utility-=.15*row[13]/(row[13]+6.)+.30*row[15]/(row[15]+3.)
                         if candidates[row[5]].get("next_slot_visible"):utility+=.12
                         if candidates[row[5]].get("retained_feeder"):
                             utility+=.12 if candidates[row[5]].get("next_slot_visible") else -.12
@@ -1694,7 +1695,7 @@ class SlowFastLoopPlanner:
                 else:
                     chosen_row=max(eligible,key=lambda row:(row[1]+diversity_weight*row[2],
                         row[3]>=self.config.feeder_min_separation_deg,row[1],-row[7]))
-                delivered,score,diversity,minimum_angle,plane_bonus,index,allocation,average_delay,capacity_score,delay_gain,delay_score,priority_gain,_priority_weighted_delay=chosen_row
+                delivered,score,diversity,minimum_angle,plane_bonus,index,allocation,average_delay,capacity_score,delay_gain,delay_score,priority_gain,_priority_weighted_delay,weighted_hops,weighted_cross,worst_sample_cross=chosen_row
                 rank=(score+diversity_weight*diversity,delivered,-average_delay,float(candidates[index]["elevation_deg"]))
                 if self.config.selection_strategy=="legacy" and self.config.capacity_weight==0 and self.config.delay_weight==0:
                     rank=(-average_delay if feasible and not capacity_only else delivered,delivered,-average_delay,float(candidates[index]["elevation_deg"]))
@@ -1713,10 +1714,14 @@ class SlowFastLoopPlanner:
                             estimated_weighted_delay_ms=round(average_delay,6),assigned_demand_gbps=round(sum(x[1] for x in allocation),6),
                             diversity_score=round(diversity,6),minimum_angular_separation_deg=round(minimum_angle,3),
                              orbital_plane_bonus=round(plane_bonus,3),priority_assigned_gbps=round(priority_gain,6),selection_reason=("重点业务优先、可行出口就近" if priority_gain>1e-9 else "五分钟平均容量与时延加权" if self.config.selection_strategy=="window_margin" else "容量可行集内优先时延"))
+                item["estimated_assigned_hops"]=round(weighted_hops,3)
+                item["estimated_assigned_cross_plane_hops"]=round(weighted_cross,3)
+                item["estimated_worst_sample_cross_plane_hops"]=round(worst_sample_cross,3)
+                item["assigned_traffic_plane_count"]=len({source_planes[source] for source,amount,_delay,_hops,_cross in allocation if amount>0 and source_planes and source in source_planes})
                 if window_capacity is not None:item["estimated_window_capacity_gbps"]=round(window_capacity,6)
                 selected.append(item);remaining[item["gateway"]]-=1
                 used[item["satellite"]]=used.get(item["satellite"],0)+1
-                for source,amount,_delay in allocation:
+                for source,amount,_delay,_hops,_cross in allocation:
                     unmet[source]=max(0.,unmet.get(source,0.)-amount)
                     priority_unmet[source]=max(0.,priority_unmet.get(source,0.)-amount)
                 if used[item["satellite"]]>=(2 if self.config.feeder_link_mode=="dual" else 1):
@@ -2187,7 +2192,7 @@ class SlowFastLoopPlanner:
             "antenna_acquisition_s":self.config.antenna_acquisition_s,
             "electronic_scan_from_zenith_deg":self.config.electronic_scan_from_zenith_deg}
 
-    def generate(self,t,positions,links,gsls,satellite_traffic,rain_scenario_percentile=None,rain_grade=None,commit=True,window_rates=None,priority_traffic=None,priority_traffic_regions=None,previous_plan=None,next_slot_visible_pairs=None,forecast_traffic=None,forecast_priority=None):
+    def generate(self,t,positions,links,gsls,satellite_traffic,rain_scenario_percentile=None,rain_grade=None,commit=True,window_rates=None,priority_traffic=None,priority_traffic_regions=None,previous_plan=None,next_slot_visible_pairs=None,forecast_traffic=None,forecast_priority=None,forecast_samples=None):
         selection_started=time.perf_counter()
         candidates=self._candidates(gsls,t,planning=True,rain_scenario_percentile=rain_scenario_percentile,rain_grade=rain_grade,positions=positions,window_rates=window_rates);demands={int(x[0]):float(x[1])*self.config.traffic_landing_ratio for x in satellite_traffic if float(x[1])>0}
         graph_key=(id(positions),id(links),len(positions),len(links)) if not commit else None
@@ -2286,7 +2291,7 @@ class SlowFastLoopPlanner:
             selection_priority={int(source):min(planning_demands.get(int(source),0.),
                 max(0.,float(value))*self.config.traffic_landing_ratio)
                 for source,value in (forecast_priority or {}).items() if float(value)>0.}
-        chosen=self._select(candidates,g,planning_demands,priority_demands=selection_priority)
+        chosen=self._select(candidates,g,planning_demands,priority_demands=selection_priority,source_planes={sid:int(row[1]) for sid,row in position_by_id.items()},forecast_samples=[{int(sid):float(value)*self.config.traffic_landing_ratio for sid,value in sample.items()} for sample in (forecast_samples or [])])
         capacity_target=sum(planning_demands.values())*(1.+reserve)
         chosen,selected_capacity,target_satisfied=self._enforce_capacity_target(
             candidates,chosen,g,planning_demands,capacity_target)
@@ -3294,6 +3299,7 @@ class SlowFastLoopPlanner:
         self.state.last_capacity_reroute_s=-math.inf
 
     def _evaluate(self,t,plan,pairs,total_demand,edges,current_traffic_satellite_count=None,positions=None,demand_by_source=None,link_cache=None):
+        evaluation_clock=time.perf_counter()
         # A fast route repair changes routes, but not this frame's feeder links.
         # Keep the radio evaluation local to update(); never reuse it across frames.
         link_key=(id(plan["links"]),plan.get("rain_grade"),bool(plan.get("offline")),
@@ -3349,6 +3355,7 @@ class SlowFastLoopPlanner:
             if link_cache is not None:
                 link_cache[link_key]=([row.copy() for row in active],
                                       [row.copy() for row in link_states],ideal,actual)
+        radio_done=time.perf_counter()
         active_feeders={x["satellite"] for x in active}
         feeder_left,gsl_by_feeder=_feeder_resources(active)
         xyz_cache=link_cache.setdefault("xyz_cache",{}) if link_cache is not None else {}
@@ -3392,6 +3399,7 @@ class SlowFastLoopPlanner:
             valid.append(row)
             feeder_left[feeder]-=amount
             if source in source_left:source_left[source]-=amount
+        routes_done=time.perf_counter()
         # Demand may drift between cached routing snapshots. Use spare capacity
         # on already validated paths before considering a costly graph search.
         for row in valid:
@@ -3424,6 +3432,7 @@ class SlowFastLoopPlanner:
         avg,bweighted,delay,p95_delay,max_delay=_route_metrics(valid)
         hop_stats=_hop_statistics(valid)
         routed_sources={int(x.get("source",-1)) for x in valid};denominator=int(current_traffic_satellite_count if current_traffic_satellite_count is not None else plan.get("traffic_satellite_count",0))
+        metrics_done=time.perf_counter()
         theoretical_deliverable=min(float(total_demand),actual)
         if scheduled+1e-3<theoretical_deliverable and demand_by_source and positions is not None:
             bound_key=("component_bound",link_key)
@@ -3435,7 +3444,8 @@ class SlowFastLoopPlanner:
                 component_bound)
         route_capacity_gap=max(0.,theoretical_deliverable-scheduled)
         route_satisfaction=1.0 if theoretical_deliverable<=1e-12 else min(1.,scheduled/theoretical_deliverable)
-        return {"id":plan["id"],"name":plan["name"],**hop_stats,"ideal_capacity_gbps":round(ideal,6),"actual_capacity_gbps":round(actual,6),
+        evaluation_timing={"radio_ms":round((radio_done-evaluation_clock)*1000,3),"routes_ms":round((routes_done-radio_done)*1000,3),"metrics_ms":round((metrics_done-routes_done)*1000,3),"component_ms":round((time.perf_counter()-metrics_done)*1000,3)}
+        return {"evaluation_timing_ms":evaluation_timing,"id":plan["id"],"name":plan["name"],**hop_stats,"ideal_capacity_gbps":round(ideal,6),"actual_capacity_gbps":round(actual,6),
           "capacity_achievement_ratio":round(actual/max(ideal,1e-12),6),"scheduled_gbps":round(scheduled,6),
           "theoretical_deliverable_gbps":round(theoretical_deliverable,6),
           "component_capacity_shortfall_gbps":round(max(0.,float(total_demand)-theoretical_deliverable),6),
@@ -3603,6 +3613,7 @@ class SlowFastLoopPlanner:
         evaluation_started=time.perf_counter()
         active=self._evaluate(t,plan,pairs,demand,edges,current_source_count,positions,demands,link_cache);action="按慢环规划执行"
         initial_evaluation_ms=(time.perf_counter()-evaluation_started)*1000
+        initial_evaluation_detail=active.get("evaluation_timing_ms",{})
         if phase_changed and phases and any(int(row.get("hops",0))>=10 for row in active.get("routes",[])):
             capacities,_=_feeder_resources(active.get("active_links",[]))
             phase_options=phases[phase].get("routes",[])+phases[phase].get("continuity_routes",[])
@@ -3690,7 +3701,7 @@ class SlowFastLoopPlanner:
             else:
                 route_needs_repair=(repair_interval_elapsed or slot_transition or newly_broken or lost_active_feeder or newly_active_feeder) and (
                     route_capacity_missing or recoverable_gap or local_rebalance or priority_path_review or long_route_review)
-        graph=None
+        graph=None;components=None
         def repair_with_shared(graph,batch,capacities,gsl,excluded,limits,priority,local,components,prefer_short):
             nonlocal shared_index,shared_search_ms,shared_source_count,shared_fallback_count
             if len(batch)<32:
@@ -3795,8 +3806,11 @@ class SlowFastLoopPlanner:
                 self.state.gap_repair_cursor+=max(1,len(selected))
                 batch={source:missing[source] for source in selected}
                 if batch:
-                    repair_started=time.perf_counter();graph=_graph(positions,links);components=_component_ids(graph)
-                    graph_build_ms=(time.perf_counter()-repair_started)*1000
+                    repair_started=time.perf_counter()
+                    if graph is None:
+                        graph_started=time.perf_counter();graph=_graph(positions,links)
+                        graph_build_ms+=(time.perf_counter()-graph_started)*1000
+                    if components is None:components=_component_ids(graph)
                     repair_source_count=len(batch)
                     repaired=_repair_routes_local(graph,batch,spare,gsl_distances,
                         excluded_feeders=exits,
@@ -3804,7 +3818,7 @@ class SlowFastLoopPlanner:
                         max_visited_per_source=500,max_exits_per_source=self.config.realtime_exit_limit_per_source,
                         priority_demands=priority_demands,component_ids=components,prefer_short_hops=True)
                     route_search_ms=(time.perf_counter()-repair_started)*1000
-                    local_route_search_ms=max(0.,route_search_ms-graph_build_ms)
+                    local_route_search_ms=route_search_ms
                     route_rebuild_ms=route_search_ms;route_rebuild_mode="\u9650\u91cf\u8865\u8def"
                     if repaired:
                         primary=[dict(row,route_continuity_rank=3) for row in active_rows]
@@ -4160,6 +4174,7 @@ class SlowFastLoopPlanner:
           "constraint_source":constraint_source,
           "route_rebuild_mode":route_rebuild_mode,"route_rebuild_ms":round(route_rebuild_ms,3),
           "initial_evaluation_ms":round(initial_evaluation_ms,3),
+          "initial_evaluation_detail_ms":initial_evaluation_detail,
           "final_evaluation_ms":round(final_evaluation_ms,3),
           "route_search_ms":round(route_search_ms,3),
           "graph_build_ms":round(graph_build_ms,3),
